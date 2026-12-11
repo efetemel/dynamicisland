@@ -1,0 +1,8 @@
+{
+  "id": "battery-devices",
+  "name": "Cihaz Pilleri",
+  "description": "AJAZZ mouse, Razer kulaklık ve Rampage klavye pil durumu (native BatteryTray)",
+  "version": "1.0.0",
+  "author": "Efe Temel",
+  "tick_ms": 2000
+}

@@ -1,0 +1,8 @@
+{
+  "id": "pomodoro",
+  "name": "Odak Zamanlayıcı",
+  "description": "25/5 dakikalık odaklanma ve mola sayacı. Çalışırken kompakt adada kalan süreyi gösterir.",
+  "version": "1.0.0",
+  "author": "Dynamic Island",
+  "tick_ms": 1000
+}

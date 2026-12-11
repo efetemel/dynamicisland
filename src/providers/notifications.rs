@@ -1,0 +1,230 @@
+use chrono::{Local, TimeZone};
+use std::collections::HashSet;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use windows::UI::Notifications::Management::{
+    UserNotificationListener, UserNotificationListenerAccessStatus,
+};
+use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds};
+use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+
+#[derive(Debug, Clone)]
+pub struct NotificationItem {
+    pub id: u32,
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+    pub time_label: String,
+    pub created_unix: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NotificationsSnapshot {
+    pub items: Vec<NotificationItem>,
+    pub restricted: bool,
+    pub latest_peek: Option<NotificationItem>,
+    pub latest_peek_seq: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum NotificationCommand {
+    Dismiss(u32),
+    ClearAll,
+}
+
+pub fn spawn_notification_worker(
+    state: Arc<Mutex<NotificationsSnapshot>>,
+    notify_redraw: Arc<dyn Fn() + Send + Sync>,
+) -> Sender<NotificationCommand> {
+    let (tx, rx) = mpsc::channel::<NotificationCommand>();
+    std::thread::Builder::new()
+        .name("notif-worker".into())
+        .spawn(move || {
+            unsafe {
+                let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            }
+            run_notification_loop(rx, state, notify_redraw);
+        })
+        .ok();
+    tx
+}
+
+fn run_notification_loop(
+    rx: Receiver<NotificationCommand>,
+    state: Arc<Mutex<NotificationsSnapshot>>,
+    notify_redraw: Arc<dyn Fn() + Send + Sync>,
+) {
+    let Ok(listener) = UserNotificationListener::Current() else {
+        let mut s = state.lock().unwrap();
+        s.restricted = true;
+        notify_redraw();
+        return;
+    };
+
+    let status = listener
+        .RequestAccessAsync()
+        .and_then(|op| op.get())
+        .unwrap_or(UserNotificationListenerAccessStatus::Denied);
+
+    if status != UserNotificationListenerAccessStatus::Allowed {
+        let mut s = state.lock().unwrap();
+        s.restricted = true;
+        notify_redraw();
+        return;
+    }
+
+    let mut seen_ids: HashSet<u32> = HashSet::new();
+    let mut first_pass = true;
+
+    loop {
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                NotificationCommand::Dismiss(id) => {
+                    let _ = listener.RemoveNotification(id);
+                }
+                NotificationCommand::ClearAll => {
+                    let _ = listener.ClearNotifications();
+                }
+            }
+        }
+
+        if let Ok(list) = listener
+            .GetNotificationsAsync(NotificationKinds::Toast)
+            .and_then(|op| op.get())
+        {
+            let mut parsed = Vec::new();
+            let count = list.Size().unwrap_or(0);
+            for i in 0..count {
+                if let Ok(n) = list.GetAt(i) {
+                    let id = n.Id().unwrap_or(0);
+                    let app_name = n
+                        .AppInfo()
+                        .and_then(|a| a.DisplayInfo())
+                        .and_then(|d| d.DisplayName())
+                        .map(|s| s.to_string_lossy())
+                        .unwrap_or_else(|_| "Windows".to_string());
+
+                    let (title, body) = extract_toast_text(&n);
+                    if !title.is_empty() || !body.is_empty() {
+                        let (created_unix, time_label) = n
+                            .CreationTime()
+                            .ok()
+                            .map(|dt| winrt_ticks_to_local(dt.UniversalTime))
+                            .unwrap_or_else(|| {
+                                let now = Local::now();
+                                (now.timestamp(), now.format("%H:%M").to_string())
+                            });
+
+                        parsed.push(NotificationItem {
+                            id,
+                            app_name,
+                            title,
+                            body,
+                            time_label,
+                            created_unix,
+                        });
+                    }
+                }
+            }
+
+            // Newest notifications first
+            parsed.sort_by(|a, b| b.created_unix.cmp(&a.created_unix).then_with(|| b.id.cmp(&a.id)));
+
+            let mut newly_arrived: Option<NotificationItem> = None;
+            for item in &parsed {
+                if !seen_ids.contains(&item.id) {
+                    seen_ids.insert(item.id);
+                    if !first_pass && newly_arrived.is_none() {
+                        newly_arrived = Some(item.clone());
+                    }
+                }
+            }
+            first_pass = false;
+
+            let mut guard = state.lock().unwrap();
+            let changed = guard.items.len() != parsed.len()
+                || guard
+                    .items
+                    .first()
+                    .map(|i| i.id)
+                    != parsed.first().map(|i| i.id);
+            guard.items = parsed;
+            if let Some(peek) = newly_arrived {
+                guard.latest_peek = Some(peek);
+                guard.latest_peek_seq = guard.latest_peek_seq.wrapping_add(1);
+                drop(guard);
+                notify_redraw();
+            } else if changed {
+                drop(guard);
+                notify_redraw();
+            }
+        }
+
+        // Wake immediately on dismiss/clear command or poll every 1.2s
+        if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(1200)) {
+            match cmd {
+                NotificationCommand::Dismiss(id) => {
+                    let _ = listener.RemoveNotification(id);
+                }
+                NotificationCommand::ClearAll => {
+                    let _ = listener.ClearNotifications();
+                }
+            }
+        }
+    }
+}
+
+/// Converts WinRT DateTime.UniversalTime (100ns ticks since 1601-01-01 UTC) to local HH:MM.
+fn winrt_ticks_to_local(ticks: i64) -> (i64, String) {
+    const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
+    let unix_secs = (ticks / 10_000_000) - WINDOWS_TO_UNIX_EPOCH_SECS;
+    if let Some(dt) = Local.timestamp_opt(unix_secs, 0).single() {
+        (unix_secs, dt.format("%H:%M").to_string())
+    } else {
+        let now = Local::now();
+        (now.timestamp(), now.format("%H:%M").to_string())
+    }
+}
+
+/// Extracts ALL text lines from a Toast notification (Discord/WhatsApp sender, channel, message body).
+fn extract_toast_text(n: &windows::UI::Notifications::UserNotification) -> (String, String) {
+    let Ok(notif) = n.Notification() else {
+        return (String::new(), String::new());
+    };
+    let Ok(visual) = notif.Visual() else {
+        return (String::new(), String::new());
+    };
+    let Ok(template) = KnownNotificationBindings::ToastGeneric() else {
+        return (String::new(), String::new());
+    };
+    let Ok(binding) = visual.GetBinding(&template) else {
+        return (String::new(), String::new());
+    };
+    let Ok(texts) = binding.GetTextElements() else {
+        return (String::new(), String::new());
+    };
+
+    let count = texts.Size().unwrap_or(0);
+    let mut lines = Vec::new();
+    for i in 0..count {
+        if let Ok(elem) = texts.GetAt(i) {
+            if let Ok(txt) = elem.Text() {
+                let s = txt.to_string_lossy().trim().to_string();
+                if !s.is_empty() {
+                    lines.push(s);
+                }
+            }
+        }
+    }
+
+    match lines.len() {
+        0 => (String::new(), String::new()),
+        1 => (lines.remove(0), String::new()),
+        _ => {
+            let title = lines.remove(0);
+            let body = lines.join("  —  ");
+            (title, body)
+        }
+    }
+}

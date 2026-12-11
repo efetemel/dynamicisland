@@ -1,0 +1,2118 @@
+use crate::config::i18n::I18n;
+use crate::config::theme::{Color, ColorMode, ThemePalette, ThemePreset, ACCENT_SWATCHES};
+use crate::config::{
+    AnimationProfile, AppConfig, DisplayMode, GreetingMode, IslandTab, TabTransition, TempUnit,
+};
+use crate::plugins::PluginManager;
+use crate::ui::d2d::{rect, D2DRenderer, TextAlign, TextStyle};
+use crate::ui::icons;
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
+    GetWindowLongPtrW, LoadCursorW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN,
+    SW_SHOW, SW_SHOWNORMAL, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CAPTION,
+    WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX, WS_SYSMENU, WS_VISIBLE,
+};
+
+const SETTINGS_CLASS: PCWSTR = w!("DynamicIslandSettingsWindow");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsCategory {
+    General,
+    Appearance,
+    Animation,
+    Position,
+    Modules,
+    Weather,
+    Plugins,
+    About,
+}
+
+impl SettingsCategory {
+    const ALL: [SettingsCategory; 8] = [
+        Self::General,
+        Self::Appearance,
+        Self::Animation,
+        Self::Position,
+        Self::Modules,
+        Self::Weather,
+        Self::Plugins,
+        Self::About,
+    ];
+
+    fn i18n_key(&self) -> &'static str {
+        match self {
+            Self::General => "settings_general",
+            Self::Appearance => "settings_appearance",
+            Self::Animation => "settings_animation",
+            Self::Position => "settings_position",
+            Self::Modules => "settings_modules",
+            Self::Weather => "settings_weather",
+            Self::Plugins => "settings_plugins",
+            Self::About => "settings_about",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextFieldFocus {
+    None,
+    UserName,
+    CustomGreeting,
+    AccentHex,
+    City,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SliderKind {
+    Opacity,
+    PillRadius,
+    PanelRadius,
+    BorderWidth,
+    PillWidth,
+    PillHeight,
+    PanelWidth,
+    PanelHeight,
+    AnimSpeed,
+    TopOffset,
+    HorizontalOffset,
+    HoverTriggerWidth,
+    HoverOpenDelay,
+    HoverCloseDelay,
+    NotifPeekDuration,
+}
+
+#[derive(Debug, Clone)]
+enum SettingAction {
+    SelectCategory(SettingsCategory),
+    FocusField(TextFieldFocus),
+    SetGreetingMode(GreetingMode),
+    SetLanguage(String),
+    ToggleAutostart,
+    OpenConfigFile,
+    ResetDefaults,
+    SetTheme(ThemePreset),
+    SetColorMode(ColorMode),
+    SetAccent(Option<String>),
+    Slider {
+        kind: SliderKind,
+        track_left: f32,
+        track_w: f32,
+    },
+    SetAnimProfile(AnimationProfile),
+    SetTabTransition(TabTransition),
+    ToggleSmoothMetrics,
+    SetDisplayMode(DisplayMode),
+    ToggleHideFullscreen,
+    ToggleHideMaximized,
+    ToggleShowSeconds,
+    ToggleSystemInPill,
+    ToggleSmartDefaultTab,
+    CycleMonitor,
+    ToggleModule(IslandTab),
+    MoveModule(IslandTab, isize),
+    ResetTabOrder,
+    ApplyWeatherCity,
+    SetTempUnit(TempUnit),
+    TogglePlugin(String),
+    TogglePeripheralsEnabled,
+    TogglePeripheralMouse,
+    TogglePeripheralHeadset,
+    TogglePeripheralKeyboard,
+    ReloadPlugins,
+    OpenPluginsFolder,
+    OpenGithub,
+}
+
+struct HitItem {
+    rect: D2D_RECT_F,
+    action: SettingAction,
+    in_content: bool,
+}
+
+struct ActiveDrag {
+    kind: SliderKind,
+    track_left: f32,
+    track_w: f32,
+}
+
+#[derive(Clone)]
+struct PluginEntry {
+    id: String,
+    name: String,
+    version: String,
+    description: String,
+    enabled: bool,
+}
+
+pub struct SettingsCallbackData {
+    pub cfg: AppConfig,
+    pub reload_plugins: bool,
+    pub weather_city_changed: bool,
+    pub closed: bool,
+}
+
+pub struct SettingsWindowState {
+    pub hwnd: HWND,
+    renderer: D2DRenderer,
+    dpi_scale: f32,
+    width: f32,
+    height: f32,
+    category: SettingsCategory,
+    focus: TextFieldFocus,
+    accent_hex_buf: String,
+    reset_armed: bool,
+    scroll_y: f32,
+    content_height: f32,
+    content_clip: D2D_RECT_F,
+    hover_pos: Option<(f32, f32)>,
+    active_drag: Option<ActiveDrag>,
+    hits: Vec<HitItem>,
+    pub cfg: AppConfig,
+    pub i18n: I18n,
+    plugins: Vec<PluginEntry>,
+    pub monitor_count: usize,
+    on_change: Box<dyn Fn(SettingsCallbackData)>,
+}
+
+fn sync_titlebar_theme(hwnd: HWND, mode: ColorMode) {
+    let dark = BOOL(if mode == ColorMode::Dark { 1 } else { 0 });
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const BOOL as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+}
+
+pub fn open_settings_window(
+    cfg: AppConfig,
+    plugins: &PluginManager,
+    monitor_count: usize,
+    on_change: Box<dyn Fn(SettingsCallbackData)>,
+) -> Option<HWND> {
+    unsafe {
+        let hinstance = GetModuleHandleW(None).ok()?;
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(settings_wnd_proc),
+            hInstance: hinstance.into(),
+            hIcon: crate::ui::tray::load_app_icon(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: SETTINGS_CLASS,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+
+        let i18n = I18n::load(&cfg.language);
+        let title = HSTRING::from(i18n.t("settings_title"));
+
+        let win_w = 820;
+        let win_h = 580;
+        let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN);
+        let pos_x = ((screen_w - win_w) / 2).max(0);
+        let pos_y = ((screen_h - win_h) / 2).max(0);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            SETTINGS_CLASS,
+            &title,
+            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+            pos_x,
+            pos_y,
+            win_w,
+            win_h,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .ok()?;
+
+        sync_titlebar_theme(hwnd, cfg.color_mode);
+
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let cw = (rc.right - rc.left).max(1) as u32;
+        let ch = (rc.bottom - rc.top).max(1) as u32;
+        let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+
+        let renderer = D2DRenderer::new(hwnd, cw, ch, dpi).ok()?;
+        let plugin_entries = plugins
+            .plugins
+            .iter()
+            .map(|p| PluginEntry {
+                id: p.manifest.id.clone(),
+                name: p.manifest.name.clone(),
+                version: p.manifest.version.clone(),
+                description: p.manifest.description.clone(),
+                enabled: p.enabled,
+            })
+            .collect();
+
+        let accent_hex_buf = cfg
+            .custom_colors
+            .accent
+            .clone()
+            .unwrap_or_default();
+
+        let state = Box::new(SettingsWindowState {
+            hwnd,
+            renderer,
+            dpi_scale: dpi,
+            width: cw as f32 / dpi,
+            height: ch as f32 / dpi,
+            category: SettingsCategory::General,
+            focus: TextFieldFocus::None,
+            accent_hex_buf,
+            reset_armed: false,
+            scroll_y: 0.0,
+            content_height: 0.0,
+            content_clip: rect(0.0, 0.0, 0.0, 0.0),
+            hover_pos: None,
+            active_drag: None,
+            hits: Vec::new(),
+            cfg,
+            i18n,
+            plugins: plugin_entries,
+            monitor_count: monitor_count.max(1),
+            on_change,
+        });
+
+        let ptr = Box::into_raw(state);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        (*ptr).render();
+        Some(hwnd)
+    }
+}
+
+impl SettingsWindowState {
+    fn emit(&self, reload_plugins: bool, weather_city_changed: bool, closed: bool) {
+        (self.on_change)(SettingsCallbackData {
+            cfg: self.cfg.clone(),
+            reload_plugins,
+            weather_city_changed,
+            closed,
+        });
+    }
+
+    fn max_scroll(&self) -> f32 {
+        let viewport_h = (self.content_clip.bottom - self.content_clip.top).max(1.0);
+        (self.content_height - viewport_h).max(0.0)
+    }
+
+    fn clamp_scroll(&mut self) {
+        let max_s = self.max_scroll();
+        self.scroll_y = self.scroll_y.clamp(0.0, max_s);
+    }
+
+    fn render(&mut self) {
+        self.hits.clear();
+        let i18n = self.i18n.clone();
+        let palette = self.cfg.palette();
+        let bg = palette.background.with_alpha(1.0);
+        let surf = palette.surface;
+        let fg = palette.text_primary;
+        let dim = palette.text_secondary;
+        let accent = palette.accent;
+        let border = palette.border;
+
+        let side_w = 196.0;
+        let header_h = 56.0;
+        let footer_h = 34.0;
+        let clip_r = rect(
+            side_w + 1.0,
+            header_h + 1.0,
+            (self.width - side_w - 1.0).max(100.0),
+            (self.height - header_h - footer_h - 2.0).max(60.0),
+        );
+        self.content_clip = clip_r;
+
+        self.renderer.begin_draw();
+        self.renderer
+            .fill_rounded_rect(rect(0.0, 0.0, self.width, self.height), 0.0, bg);
+
+        // Sidebar
+        self.renderer
+            .fill_rounded_rect(rect(0.0, 0.0, side_w, self.height), 0.0, surf);
+        self.renderer
+            .draw_line(side_w, 0.0, side_w, self.height, 1.0, border);
+
+        self.renderer.draw_text(
+            i18n.t("app_name"),
+            rect(18.0, 16.0, side_w - 36.0, 24.0),
+            TextStyle::Subtitle,
+            fg,
+            TextAlign::Left,
+            true,
+        );
+        self.renderer.draw_text(
+            "v0.2",
+            rect(18.0, 36.0, side_w - 36.0, 14.0),
+            TextStyle::Micro,
+            dim,
+            TextAlign::Left,
+            true,
+        );
+
+        for (i, cat) in SettingsCategory::ALL.iter().enumerate() {
+            let cy = 66.0 + i as f32 * 36.0;
+            let cr = rect(10.0, cy, side_w - 20.0, 32.0);
+            let active = *cat == self.category;
+            let hovered = is_hov(self.hover_pos, cr);
+            if active {
+                self.renderer
+                    .fill_rounded_rect(cr, 8.0, palette.surface_hover);
+                // Crisp 3px left accent indicator
+                self.renderer.fill_rounded_rect(
+                    rect(cr.left + 3.0, cr.top + 7.0, 3.0, 18.0),
+                    1.5,
+                    accent,
+                );
+            } else if hovered {
+                self.renderer
+                    .fill_rounded_rect(cr, 8.0, palette.surface_hover.with_alpha(0.55));
+            }
+            let cat_col = if active || hovered { fg } else { dim };
+            let icon_cx = cr.left + 20.0;
+            let icon_cy = cr.top + 16.0;
+            match cat {
+                SettingsCategory::General => icons::draw_sliders_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
+                SettingsCategory::Appearance => icons::draw_palette_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
+                SettingsCategory::Animation => icons::draw_spark_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
+                SettingsCategory::Position => icons::draw_monitor_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
+                SettingsCategory::Modules => icons::draw_grid_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
+                SettingsCategory::Weather => icons::draw_sun_small_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
+                SettingsCategory::Plugins => icons::draw_cube_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
+                SettingsCategory::About => icons::draw_info_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
+            }
+            self.renderer.draw_text(
+                i18n.t(cat.i18n_key()),
+                rect(cr.left + 34.0, cr.top, cr.right - cr.left - 42.0, 32.0),
+                if active {
+                    TextStyle::BodyMedium
+                } else {
+                    TextStyle::Body
+                },
+                cat_col,
+                TextAlign::Left,
+                true,
+            );
+            self.hits.push(HitItem {
+                rect: cr,
+                action: SettingAction::SelectCategory(*cat),
+                in_content: false,
+            });
+        }
+
+        // Sidebar bottom shortcut: open config.toml
+        let cfg_btn = rect(12.0, self.height - 40.0, side_w - 24.0, 28.0);
+        self.draw_button(cfg_btn, i18n.t("btn_open_config"), false, false, &palette);
+        self.hits.push(HitItem {
+            rect: cfg_btn,
+            action: SettingAction::OpenConfigFile,
+            in_content: false,
+        });
+
+        // Header bar
+        let cx = side_w + 26.0;
+        let cw = (self.width - side_w - 52.0).max(260.0);
+        self.renderer.draw_text(
+            i18n.t(self.category.i18n_key()),
+            rect(cx, 14.0, cw, 28.0),
+            TextStyle::Title,
+            fg,
+            TextAlign::Left,
+            true,
+        );
+        self.renderer
+            .draw_line(side_w, header_h, self.width, header_h, 1.0, border);
+
+        // Scrollable content area
+        self.renderer.push_rect_clip(clip_r);
+        let start_y = header_h + 18.0 - self.scroll_y;
+        let mut y = start_y;
+
+        match self.category {
+            SettingsCategory::General => {
+                y = self.draw_section_header(cx, y, i18n.t("sec_identity"), dim);
+                self.draw_text_input_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("lbl_user_name"),
+                    &self.cfg.user_name.clone(),
+                    self.focus == TextFieldFocus::UserName,
+                    TextFieldFocus::UserName,
+                    None,
+                    &palette,
+                );
+                y += 44.0;
+
+                let greet_opts = [
+                    (i18n.t("greeting_mode_simple"), GreetingMode::Simple),
+                    (i18n.t("greeting_mode_time"), GreetingMode::TimeOfDay),
+                    (i18n.t("greeting_mode_custom"), GreetingMode::CustomOnly),
+                ];
+                self.draw_segmented_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("lbl_greeting_mode"),
+                    &greet_opts,
+                    self.cfg.greeting_mode,
+                    SettingAction::SetGreetingMode,
+                    &palette,
+                );
+                y += 44.0;
+
+                if self.cfg.greeting_mode == GreetingMode::CustomOnly {
+                    self.draw_text_input_row(
+                        cx,
+                        y,
+                        cw,
+                        i18n.t("lbl_custom_greeting"),
+                        &self.cfg.custom_greeting.clone(),
+                        self.focus == TextFieldFocus::CustomGreeting,
+                        TextFieldFocus::CustomGreeting,
+                        None,
+                        &palette,
+                    );
+                    y += 44.0;
+                }
+
+                let lang_opts = [("Türkçe", "tr"), ("English", "en")];
+                let cur_lang = self.cfg.language.clone();
+                self.draw_segmented_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("lbl_language"),
+                    &lang_opts,
+                    cur_lang.as_str(),
+                    |code| SettingAction::SetLanguage(code.to_string()),
+                    &palette,
+                );
+                y += 52.0;
+
+                y = self.draw_section_header(cx, y, i18n.t("sec_system"), dim);
+                self.draw_toggle_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("lbl_autostart"),
+                    None,
+                    self.cfg.autostart,
+                    SettingAction::ToggleAutostart,
+                    &palette,
+                );
+                y += 46.0;
+
+                let reset_lbl = if self.reset_armed {
+                    i18n.t("btn_reset_confirm")
+                } else {
+                    i18n.t("btn_reset_defaults")
+                };
+                let reset_r = rect(cx, y, 210.0, 32.0);
+                self.draw_button(reset_r, reset_lbl, self.reset_armed, self.reset_armed, &palette);
+                self.hits.push(HitItem {
+                    rect: reset_r,
+                    action: SettingAction::ResetDefaults,
+                    in_content: true,
+                });
+                y += 44.0;
+            }
+
+            SettingsCategory::Appearance => {
+                // Live Pill Preview
+                y = self.draw_section_header(cx, y, i18n.t("lbl_preview"), dim);
+                self.draw_live_preview(cx, y, cw, &palette, &i18n);
+                y += 88.0;
+
+                y = self.draw_section_header(cx, y, i18n.t("sec_theme"), dim);
+                let modes = [
+                    (i18n.t("mode_dark"), ColorMode::Dark),
+                    (i18n.t("mode_light"), ColorMode::Light),
+                ];
+                self.draw_segmented_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("lbl_color_mode"),
+                    &modes,
+                    self.cfg.color_mode,
+                    SettingAction::SetColorMode,
+                    &palette,
+                );
+                y += 44.0;
+
+                // 4 Theme Preset cards with palette dots
+                self.draw_label(cx, y + 2.0, i18n.t("lbl_theme_preset"), dim);
+                let grid_x = cx + 180.0;
+                let card_w = ((cw - 180.0 - 10.0) * 0.5).max(120.0);
+                for (i, preset) in ThemePreset::ALL.iter().enumerate() {
+                    let col = i % 2;
+                    let row = i / 2;
+                    let br = rect(
+                        grid_x + col as f32 * (card_w + 10.0),
+                        y + row as f32 * 38.0,
+                        card_w,
+                        32.0,
+                    );
+                    let active = self.cfg.theme_preset == *preset;
+                    let hovered = is_hov_in_clip(self.hover_pos, br, clip_r);
+                    let card_bg = if active {
+                        palette.surface_hover
+                    } else if hovered {
+                        palette.surface_hover.with_alpha(0.6)
+                    } else {
+                        surf
+                    };
+                    self.renderer.fill_rounded_rect(br, 8.0, card_bg);
+                    self.renderer.stroke_rounded_rect(
+                        br,
+                        8.0,
+                        if active { 1.4 } else { 1.0 },
+                        if active { accent } else { border },
+                    );
+
+                    // 3 tiny palette swatch dots
+                    let sample = ThemePalette::resolve(
+                        *preset,
+                        self.cfg.color_mode,
+                        1.0,
+                        &Default::default(),
+                    );
+                    let dot_y = br.top + 16.0;
+                    self.renderer.fill_circle(br.left + 14.0, dot_y, 4.5, sample.background);
+                    self.renderer.stroke_circle(br.left + 14.0, dot_y, 4.5, 0.8, border);
+                    self.renderer.fill_circle(br.left + 25.0, dot_y, 4.5, sample.accent);
+
+                    self.renderer.draw_text(
+                        i18n.t(preset.i18n_key()),
+                        rect(br.left + 36.0, br.top, card_w - 42.0, 32.0),
+                        TextStyle::Caption,
+                        fg,
+                        TextAlign::Left,
+                        true,
+                    );
+                    self.hits.push(HitItem {
+                        rect: br,
+                        action: SettingAction::SetTheme(*preset),
+                        in_content: true,
+                    });
+                }
+                y += 84.0;
+
+                // Accent Swatches
+                self.draw_label(cx, y, i18n.t("lbl_custom_accent"), dim);
+                let reset_r = rect(grid_x, y + 2.0, 50.0, 26.0);
+                self.draw_button(
+                    reset_r,
+                    "Auto",
+                    self.cfg.custom_colors.accent.is_none(),
+                    false,
+                    &palette,
+                );
+                self.hits.push(HitItem {
+                    rect: reset_r,
+                    action: SettingAction::SetAccent(None),
+                    in_content: true,
+                });
+                for (i, hex) in ACCENT_SWATCHES.iter().enumerate() {
+                    let sx = grid_x + 58.0 + i as f32 * 28.0;
+                    let sr = rect(sx, y + 4.0, 22.0, 22.0);
+                    if let Some(c) = Color::from_hex(hex) {
+                        self.renderer.fill_rounded_rect(sr, 11.0, c);
+                        if self.cfg.custom_colors.accent.as_deref() == Some(*hex) {
+                            self.renderer.stroke_rounded_rect(sr, 11.0, 2.0, fg);
+                        }
+                        self.hits.push(HitItem {
+                            rect: sr,
+                            action: SettingAction::SetAccent(Some((*hex).to_string())),
+                            in_content: true,
+                        });
+                    }
+                }
+                y += 40.0;
+
+                // Custom Hex Accent Input
+                let hex_preview = Color::from_hex(&self.accent_hex_buf);
+                self.draw_text_input_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("lbl_custom_accent_hex"),
+                    &self.accent_hex_buf.clone(),
+                    self.focus == TextFieldFocus::AccentHex,
+                    TextFieldFocus::AccentHex,
+                    hex_preview,
+                    &palette,
+                );
+                y += 50.0;
+
+                // Geometry & Dimensions Sliders
+                y = self.draw_section_header(cx, y, i18n.t("sec_geometry"), dim);
+                y = self.draw_slider_row(
+                    cx, y, cw, i18n.t("lbl_opacity"),
+                    &format!("{:.0}%", self.cfg.opacity * 100.0),
+                    (self.cfg.opacity - 0.60) / 0.40,
+                    SliderKind::Opacity, &palette,
+                );
+                y = self.draw_slider_row(
+                    cx, y, cw, i18n.t("lbl_pill_radius"),
+                    &format!("{:.0} px", self.cfg.pill_corner_radius),
+                    (self.cfg.pill_corner_radius - 4.0) / 24.0,
+                    SliderKind::PillRadius, &palette,
+                );
+                y = self.draw_slider_row(
+                    cx, y, cw, i18n.t("lbl_panel_radius"),
+                    &format!("{:.0} px", self.cfg.panel_corner_radius),
+                    (self.cfg.panel_corner_radius - 6.0) / 34.0,
+                    SliderKind::PanelRadius, &palette,
+                );
+                y = self.draw_slider_row(
+                    cx, y, cw, i18n.t("lbl_border_width"),
+                    &format!("{:.1} px", self.cfg.border_width),
+                    self.cfg.border_width / 3.0,
+                    SliderKind::BorderWidth, &palette,
+                );
+                y = self.draw_slider_row(
+                    cx, y, cw, i18n.t("lbl_pill_width"),
+                    &format!("{:.0} px", self.cfg.pill_width),
+                    (self.cfg.pill_width - 180.0) / 240.0,
+                    SliderKind::PillWidth, &palette,
+                );
+                y = self.draw_slider_row(
+                    cx, y, cw, i18n.t("lbl_pill_height"),
+                    &format!("{:.0} px", self.cfg.pill_height),
+                    (self.cfg.pill_height - 28.0) / 28.0,
+                    SliderKind::PillHeight, &palette,
+                );
+                y = self.draw_slider_row(
+                    cx, y, cw, i18n.t("lbl_panel_width"),
+                    &format!("{:.0} px", self.cfg.panel_width),
+                    (self.cfg.panel_width - 440.0) / 180.0,
+                    SliderKind::PanelWidth, &palette,
+                );
+                y = self.draw_slider_row(
+                    cx, y, cw, i18n.t("lbl_panel_height"),
+                    &format!("{:.0} px", self.cfg.panel_height),
+                    (self.cfg.panel_height - 240.0) / 100.0,
+                    SliderKind::PanelHeight, &palette,
+                );
+            }
+
+            SettingsCategory::Animation => {
+                y = self.draw_section_header(cx, y, i18n.t("sec_motion"), dim);
+                self.draw_label(cx, y + 2.0, i18n.t("lbl_anim_profile"), dim);
+                let grid_x = cx + 180.0;
+                let card_w = ((cw - 180.0 - 10.0) * 0.5).max(120.0);
+                for (i, prof) in AnimationProfile::ALL.iter().enumerate() {
+                    let col = i % 2;
+                    let row = i / 2;
+                    let br = rect(
+                        grid_x + col as f32 * (card_w + 10.0),
+                        y + row as f32 * 36.0,
+                        card_w,
+                        30.0,
+                    );
+                    self.draw_button(
+                        br,
+                        i18n.t(prof.i18n_key()),
+                        self.cfg.animation_profile == *prof,
+                        false,
+                        &palette,
+                    );
+                    self.hits.push(HitItem {
+                        rect: br,
+                        action: SettingAction::SetAnimProfile(*prof),
+                        in_content: true,
+                    });
+                }
+                y += 84.0;
+
+                let trans_opts = [
+                    (i18n.t("trans_slide"), TabTransition::Slide),
+                    (i18n.t("trans_fade"), TabTransition::Fade),
+                    (i18n.t("trans_scale"), TabTransition::Scale),
+                ];
+                self.draw_segmented_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("lbl_tab_transition"),
+                    &trans_opts,
+                    self.cfg.tab_transition,
+                    SettingAction::SetTabTransition,
+                    &palette,
+                );
+                y += 46.0;
+
+                y = self.draw_slider_row(
+                    cx, y, cw, i18n.t("lbl_anim_speed"),
+                    &format!("{:.2}x", self.cfg.animation_speed),
+                    (self.cfg.animation_speed - 0.45) / 1.75,
+                    SliderKind::AnimSpeed, &palette,
+                );
+                y += 12.0;
+
+                self.draw_toggle_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("lbl_smooth_metrics"),
+                    Some(i18n.t("lbl_smooth_metrics_hint")),
+                    self.cfg.smooth_metrics,
+                    SettingAction::ToggleSmoothMetrics,
+                    &palette,
+                );
+                y += 48.0;
+            }
+
+            SettingsCategory::Position => {
+                y = self.draw_section_header(cx, y, i18n.t("sec_placement"), dim);
+                let disp_opts = [
+                    (i18n.t("display_always_pill"), DisplayMode::AlwaysPill),
+                    (i18n.t("display_auto_hide"), DisplayMode::AutoHide),
+                ];
+                self.draw_segmented_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("lbl_display_mode"),
+                    &disp_opts,
+                    self.cfg.display_mode,
+                    SettingAction::SetDisplayMode,
+                    &palette,
+                );
+                y += 44.0;
+
+                self.draw_label(cx, y, i18n.t("lbl_monitor"), dim);
+                let mon_r = rect(cx + 180.0, y, 160.0, 30.0);
+                self.draw_button(
+                    mon_r,
+                    &format!("#{} / {}", self.cfg.monitor_index + 1, self.monitor_count),
+                    false,
+                    false,
+                    &palette,
+                );
+                self.hits.push(HitItem {
+                    rect: mon_r,
+                    action: SettingAction::CycleMonitor,
+                    in_content: true,
+                });
+                y += 44.0;
+
+                y = self.draw_slider_row(
+                    cx, y, cw, i18n.t("lbl_top_offset"),
+                    &format!("{:.0} px", self.cfg.top_offset),
+                    self.cfg.top_offset / 60.0,
+                    SliderKind::TopOffset, &palette,
+                );
+                y = self.draw_slider_row(
+                    cx, y, cw, i18n.t("lbl_horizontal_offset"),
+                    &format!("{:+.0} px", self.cfg.horizontal_offset),
+                    (self.cfg.horizontal_offset + 240.0) / 480.0,
+                    SliderKind::HorizontalOffset, &palette,
+                );
+                y = self.draw_slider_row(
+                    cx, y, cw, i18n.t("lbl_hover_trigger_width"),
+                    &format!("{:.0} px", self.cfg.hover_trigger_width),
+                    (self.cfg.hover_trigger_width - 120.0) / 440.0,
+                    SliderKind::HoverTriggerWidth, &palette,
+                );
+                y += 8.0;
+
+                y = self.draw_section_header(cx, y, i18n.t("sec_timing"), dim);
+                y = self.draw_slider_row(
+                    cx, y, cw, i18n.t("lbl_hover_delay"),
+                    &format!("{} ms", self.cfg.hover_open_delay_ms),
+                    self.cfg.hover_open_delay_ms as f32 / 500.0,
+                    SliderKind::HoverOpenDelay, &palette,
+                );
+                y = self.draw_slider_row(
+                    cx, y, cw, i18n.t("lbl_hover_close_delay"),
+                    &format!("{} ms", self.cfg.hover_close_delay_ms),
+                    (self.cfg.hover_close_delay_ms as f32 - 100.0) / 1100.0,
+                    SliderKind::HoverCloseDelay, &palette,
+                );
+                y = self.draw_slider_row(
+                    cx, y, cw, i18n.t("lbl_notif_peek_duration"),
+                    &format!("{} s", self.cfg.notif_peek_duration_secs),
+                    (self.cfg.notif_peek_duration_secs as f32 - 2.0) / 10.0,
+                    SliderKind::NotifPeekDuration, &palette,
+                );
+                y += 8.0;
+
+                y = self.draw_section_header(cx, y, i18n.t("sec_visibility"), dim);
+                self.draw_toggle_row(
+                    cx, y, cw, i18n.t("lbl_hide_fullscreen"), None,
+                    self.cfg.hide_in_fullscreen, SettingAction::ToggleHideFullscreen, &palette,
+                );
+                y += 38.0;
+                self.draw_toggle_row(
+                    cx, y, cw, i18n.t("lbl_hide_maximized"), None,
+                    self.cfg.hide_when_maximized, SettingAction::ToggleHideMaximized, &palette,
+                );
+                y += 38.0;
+                self.draw_toggle_row(
+                    cx, y, cw, i18n.t("lbl_show_seconds"), None,
+                    self.cfg.show_seconds, SettingAction::ToggleShowSeconds, &palette,
+                );
+                y += 38.0;
+                self.draw_toggle_row(
+                    cx, y, cw, i18n.t("lbl_system_in_pill"), None,
+                    self.cfg.show_system_in_pill, SettingAction::ToggleSystemInPill, &palette,
+                );
+                y += 40.0;
+            }
+
+            SettingsCategory::Modules => {
+                // Opening behavior
+                y = self.draw_section_header(cx, y, i18n.t("sec_tab_behavior"), dim);
+                self.draw_toggle_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("lbl_smart_default_tab"),
+                    Some(i18n.t("lbl_smart_default_tab_hint")),
+                    self.cfg.smart_default_tab,
+                    SettingAction::ToggleSmartDefaultTab,
+                    &palette,
+                );
+                y += 52.0;
+
+                // Active tabs in exact user order + Reset Order button
+                let reset_ord_r = rect(cx + cw - 110.0, y - 4.0, 110.0, 24.0);
+                self.draw_button(reset_ord_r, i18n.t("btn_reset_order"), false, false, &palette);
+                self.hits.push(HitItem {
+                    rect: reset_ord_r,
+                    action: SettingAction::ResetTabOrder,
+                    in_content: true,
+                });
+                y = self.draw_section_header(cx, y, i18n.t("sec_active_tabs"), dim);
+
+                let enabled_tabs = self.cfg.enabled_tabs.clone();
+                let enabled_len = enabled_tabs.len();
+                for (idx, tab) in enabled_tabs.iter().copied().enumerate() {
+                    let row_r = rect(cx, y, cw, 38.0);
+                    self.renderer.fill_rounded_rect(row_r, 9.0, surf);
+                    self.renderer.stroke_rounded_rect(row_r, 9.0, 1.0, border);
+
+                    // Order index badge
+                    let badge_r = rect(row_r.left + 10.0, y + 8.0, 22.0, 22.0);
+                    self.renderer
+                        .fill_rounded_rect(badge_r, 6.0, palette.surface_hover);
+                    self.renderer.draw_text(
+                        &format!("{}", idx + 1),
+                        badge_r,
+                        TextStyle::Micro,
+                        dim,
+                        TextAlign::Center,
+                        true,
+                    );
+
+                    self.renderer.draw_text(
+                        i18n.t(tab.i18n_key()),
+                        rect(row_r.left + 42.0, row_r.top, 200.0, 38.0),
+                        TextStyle::BodyMedium,
+                        fg,
+                        TextAlign::Left,
+                        true,
+                    );
+
+                    let up_r = rect(row_r.right - 134.0, y + 6.0, 30.0, 26.0);
+                    let dn_r = rect(row_r.right - 98.0, y + 6.0, 30.0, 26.0);
+                    let can_up = idx > 0;
+                    let can_dn = idx + 1 < enabled_len;
+
+                    self.draw_order_btn(up_r, "↑", can_up, &palette);
+                    self.draw_order_btn(dn_r, "↓", can_dn, &palette);
+                    if can_up {
+                        self.hits.push(HitItem {
+                            rect: up_r,
+                            action: SettingAction::MoveModule(tab, -1),
+                            in_content: true,
+                        });
+                    }
+                    if can_dn {
+                        self.hits.push(HitItem {
+                            rect: dn_r,
+                            action: SettingAction::MoveModule(tab, 1),
+                            in_content: true,
+                        });
+                    }
+
+                    let sw_r = rect(row_r.right - 52.0, y + 8.0, 40.0, 22.0);
+                    self.draw_switch(sw_r, true, enabled_len > 1, &palette);
+                    if enabled_len > 1 {
+                        self.hits.push(HitItem {
+                            rect: sw_r,
+                            action: SettingAction::ToggleModule(tab),
+                            in_content: true,
+                        });
+                    }
+                    y += 44.0;
+                }
+
+                // Disabled tabs section (if any)
+                let disabled: Vec<IslandTab> = IslandTab::ALL
+                    .iter()
+                    .copied()
+                    .filter(|t| !self.cfg.is_tab_enabled(*t))
+                    .collect();
+                if !disabled.is_empty() {
+                    y += 10.0;
+                    y = self.draw_section_header(cx, y, i18n.t("sec_disabled_tabs"), dim);
+                    for tab in disabled {
+                        let row_r = rect(cx, y, cw, 36.0);
+                        self.renderer
+                            .fill_rounded_rect(row_r, 9.0, surf.with_alpha(0.65));
+                        self.renderer.draw_text(
+                            i18n.t(tab.i18n_key()),
+                            rect(row_r.left + 16.0, row_r.top, 200.0, 36.0),
+                            TextStyle::Body,
+                            dim,
+                            TextAlign::Left,
+                            true,
+                        );
+                        let sw_r = rect(row_r.right - 52.0, y + 7.0, 40.0, 22.0);
+                        self.draw_switch(sw_r, false, true, &palette);
+                        self.hits.push(HitItem {
+                            rect: sw_r,
+                            action: SettingAction::ToggleModule(tab),
+                            in_content: true,
+                        });
+                        y += 42.0;
+                    }
+                }
+            }
+
+            SettingsCategory::Weather => {
+                y = self.draw_section_header(cx, y, i18n.t("sec_location"), dim);
+
+                // City text input + Apply button
+                self.draw_label(cx, y, i18n.t("lbl_city"), dim);
+                let apply_w = 82.0;
+                let ir = rect(cx + 180.0, y, (cw - 180.0 - apply_w - 8.0).max(120.0), 32.0);
+                self.draw_text_box(
+                    ir,
+                    &self.cfg.weather_city.clone(),
+                    self.focus == TextFieldFocus::City,
+                    None,
+                    &palette,
+                );
+                self.hits.push(HitItem {
+                    rect: ir,
+                    action: SettingAction::FocusField(TextFieldFocus::City),
+                    in_content: true,
+                });
+
+                let ap_r = rect(ir.right + 8.0, y, apply_w, 32.0);
+                self.draw_button(ap_r, i18n.t("lbl_apply"), true, false, &palette);
+                self.hits.push(HitItem {
+                    rect: ap_r,
+                    action: SettingAction::ApplyWeatherCity,
+                    in_content: true,
+                });
+                y += 48.0;
+
+                let unit_opts = [("°C", TempUnit::Celsius), ("°F", TempUnit::Fahrenheit)];
+                self.draw_segmented_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("lbl_temp_unit"),
+                    &unit_opts,
+                    self.cfg.temp_unit,
+                    SettingAction::SetTempUnit,
+                    &palette,
+                );
+                y += 46.0;
+            }
+
+            SettingsCategory::Plugins => {
+                self.draw_toggle_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("lbl_peripherals_enabled"),
+                    Some(i18n.t("lbl_peripherals_hint")),
+                    self.cfg.peripherals_enabled,
+                    SettingAction::TogglePeripheralsEnabled,
+                    &palette,
+                );
+                y += 46.0;
+
+                if self.cfg.peripherals_enabled {
+                    let sub_card = rect(cx, y, cw, 114.0);
+                    self.renderer.fill_rounded_rect(sub_card, 10.0, surf);
+                    self.renderer.stroke_rounded_rect(sub_card, 10.0, 1.0, border);
+
+                    let sx = cx + 14.0;
+                    let sw = cw - 28.0;
+                    let mut sy = y + 6.0;
+                    self.draw_toggle_row(
+                        sx,
+                        sy,
+                        sw,
+                        i18n.t("lbl_peripheral_mouse"),
+                        None,
+                        self.cfg.peripherals_mouse,
+                        SettingAction::TogglePeripheralMouse,
+                        &palette,
+                    );
+                    sy += 34.0;
+                    self.draw_toggle_row(
+                        sx,
+                        sy,
+                        sw,
+                        i18n.t("lbl_peripheral_headset"),
+                        None,
+                        self.cfg.peripherals_headset,
+                        SettingAction::TogglePeripheralHeadset,
+                        &palette,
+                    );
+                    sy += 34.0;
+                    self.draw_toggle_row(
+                        sx,
+                        sy,
+                        sw,
+                        i18n.t("lbl_peripheral_keyboard"),
+                        None,
+                        self.cfg.peripherals_keyboard,
+                        SettingAction::TogglePeripheralKeyboard,
+                        &palette,
+                    );
+                    y += 126.0;
+                } else {
+                    y += 6.0;
+                }
+
+                let open_r = rect(cx, y, 134.0, 32.0);
+                let rel_r = rect(cx + 144.0, y, 108.0, 32.0);
+                self.draw_button(open_r, i18n.t("plugins_open_folder"), false, false, &palette);
+                self.draw_button(rel_r, i18n.t("plugins_reload"), true, false, &palette);
+                self.hits.push(HitItem {
+                    rect: open_r,
+                    action: SettingAction::OpenPluginsFolder,
+                    in_content: true,
+                });
+                self.hits.push(HitItem {
+                    rect: rel_r,
+                    action: SettingAction::ReloadPlugins,
+                    in_content: true,
+                });
+                y += 48.0;
+
+                if self.plugins.is_empty() {
+                    self.renderer.draw_text(
+                        i18n.t("plugins_empty"),
+                        rect(cx, y, cw, 28.0),
+                        TextStyle::Body,
+                        dim,
+                        TextAlign::Left,
+                        true,
+                    );
+                    y += 36.0;
+                } else {
+                    for p in self.plugins.clone() {
+                        let rr = rect(cx, y, cw, 56.0);
+                        self.renderer.fill_rounded_rect(rr, 10.0, surf);
+                        self.renderer.stroke_rounded_rect(rr, 10.0, 1.0, border);
+                        let title = if p.version.is_empty() {
+                            p.name.clone()
+                        } else {
+                            format!("{}  v{}", p.name, p.version)
+                        };
+                        self.renderer.draw_text(
+                            &title,
+                            rect(rr.left + 14.0, rr.top + 8.0, cw - 80.0, 20.0),
+                            TextStyle::BodyMedium,
+                            if p.enabled { fg } else { dim },
+                            TextAlign::Left,
+                            true,
+                        );
+                        if !p.description.is_empty() {
+                            self.renderer.draw_text(
+                                &p.description,
+                                rect(rr.left + 14.0, rr.top + 28.0, cw - 80.0, 20.0),
+                                TextStyle::Caption,
+                                dim,
+                                TextAlign::Left,
+                                true,
+                            );
+                        }
+                        let sw_r = rect(rr.right - 54.0, rr.top + 17.0, 40.0, 22.0);
+                        self.draw_switch(sw_r, p.enabled, true, &palette);
+                        self.hits.push(HitItem {
+                            rect: sw_r,
+                            action: SettingAction::TogglePlugin(p.id),
+                            in_content: true,
+                        });
+                        y += 64.0;
+                    }
+                }
+            }
+
+            SettingsCategory::About => {
+                // App title & version badge
+                let card = rect(cx, y, cw, 256.0);
+                self.renderer.fill_rounded_rect(card, 12.0, surf);
+                self.renderer.stroke_rounded_rect(card, 12.0, 1.0, border);
+
+                self.renderer.draw_text(
+                    i18n.t("app_name"),
+                    rect(cx + 20.0, y + 18.0, cw - 120.0, 28.0),
+                    TextStyle::Title,
+                    fg,
+                    TextAlign::Left,
+                    true,
+                );
+                let ver_r = rect(card.right - 72.0, y + 20.0, 52.0, 24.0);
+                self.renderer.fill_rounded_rect(ver_r, 6.0, accent);
+                self.renderer.draw_text(
+                    "v0.2",
+                    ver_r,
+                    TextStyle::Caption,
+                    palette.accent_text,
+                    TextAlign::Center,
+                    true,
+                );
+
+                self.renderer
+                    .draw_line(cx + 20.0, y + 58.0, card.right - 20.0, y + 58.0, 1.0, border);
+
+                let rows = [
+                    (i18n.t("about_version"), "v0.2"),
+                    (i18n.t("about_developer"), "Efe Temel"),
+                    (i18n.t("about_github"), "github.com/efetemel"),
+                    (i18n.t("about_tech"), "Rust · Direct2D · DirectComposition · WinRT"),
+                ];
+                for (idx, (k, v)) in rows.iter().enumerate() {
+                    let ry = y + 68.0 + idx as f32 * 33.0;
+                    self.renderer.draw_text(
+                        k,
+                        rect(cx + 20.0, ry, 140.0, 26.0),
+                        TextStyle::Body,
+                        dim,
+                        TextAlign::Left,
+                        true,
+                    );
+                    let val_col = if *v == "github.com/efetemel" { accent } else { fg };
+                    self.renderer.draw_text(
+                        v,
+                        rect(cx + 168.0, ry, cw - 188.0, 26.0),
+                        TextStyle::BodyMedium,
+                        val_col,
+                        TextAlign::Left,
+                        true,
+                    );
+                }
+
+                self.renderer.draw_line(
+                    cx + 20.0,
+                    y + 206.0,
+                    card.right - 20.0,
+                    y + 206.0,
+                    1.0,
+                    border,
+                );
+                self.renderer.draw_text(
+                    i18n.t("about_batterytray_note"),
+                    rect(cx + 20.0, y + 214.0, cw - 40.0, 32.0),
+                    TextStyle::CaptionWrap,
+                    dim,
+                    TextAlign::Left,
+                    true,
+                );
+
+                y += 272.0;
+
+                let gh_btn = rect(cx, y, 168.0, 32.0);
+                self.draw_button(gh_btn, i18n.t("about_open_github"), true, false, &palette);
+                self.hits.push(HitItem {
+                    rect: gh_btn,
+                    action: SettingAction::OpenGithub,
+                    in_content: true,
+                });
+                y += 44.0;
+            }
+        }
+
+        self.content_height = (y - start_y) + 24.0;
+        self.renderer.pop_rect_clip();
+
+        // Thin scrollbar when content overflows
+        let max_s = self.max_scroll();
+        if max_s > 1.0 {
+            let track_h = (clip_r.bottom - clip_r.top - 12.0).max(20.0);
+            let viewport_h = clip_r.bottom - clip_r.top;
+            let thumb_h = ((viewport_h / self.content_height) * track_h).clamp(28.0, track_h);
+            let frac = (self.scroll_y / max_s).clamp(0.0, 1.0);
+            let thumb_y = clip_r.top + 6.0 + frac * (track_h - thumb_h);
+            self.renderer.fill_rounded_rect(
+                rect(self.width - 9.0, thumb_y, 4.0, thumb_h),
+                2.0,
+                dim.with_alpha(0.35),
+            );
+        }
+
+        // Footer bar
+        let foot_y = self.height - footer_h;
+        self.renderer
+            .draw_line(side_w, foot_y, self.width, foot_y, 1.0, border);
+        self.renderer.draw_text(
+            i18n.t("lbl_save_note"),
+            rect(cx, foot_y, cw, footer_h),
+            TextStyle::Micro,
+            dim,
+            TextAlign::Left,
+            true,
+        );
+
+        self.renderer.end_draw();
+    }
+
+    fn draw_section_header(&self, x: f32, y: f32, text: &str, color: Color) -> f32 {
+        self.renderer.draw_text(
+            text,
+            rect(x, y, 360.0, 18.0),
+            TextStyle::SectionLabel,
+            color,
+            TextAlign::Left,
+            true,
+        );
+        y + 26.0
+    }
+
+    fn draw_live_preview(&self, x: f32, y: f32, w: f32, p: &ThemePalette, i18n: &I18n) {
+        let stage = rect(x, y, w, 74.0);
+        let stage_bg = if self.cfg.color_mode == ColorMode::Dark {
+            Color::from_rgb(26, 29, 36)
+        } else {
+            Color::from_rgb(214, 219, 226)
+        };
+        self.renderer.fill_rounded_rect(stage, 12.0, stage_bg);
+        self.renderer.stroke_rounded_rect(stage, 12.0, 1.0, p.border);
+
+        // Proportional compact pill preview
+        let pw = self.cfg.pill_width.min(w - 36.0);
+        let ph = self.cfg.pill_height.min(54.0);
+        let pr = self.cfg.pill_corner_radius.min(ph * 0.5);
+        let px = x + (w - pw) * 0.5;
+        let py = y + (74.0 - ph) * 0.5;
+        let pill_r = rect(px, py, pw, ph);
+
+        self.renderer.fill_rounded_rect(
+            rect(px - 1.0, py + 2.0, pw + 2.0, ph + 2.0),
+            pr + 1.0,
+            Color::from_rgba(0, 0, 0, 0.24),
+        );
+        self.renderer.fill_rounded_rect(pill_r, pr, p.background);
+        if self.cfg.border_width > 0.05 {
+            self.renderer
+                .stroke_rounded_rect(pill_r, pr, self.cfg.border_width, p.border);
+        }
+
+        let cy = py + ph * 0.5;
+        self.renderer.fill_circle(px + 15.0, cy, 3.5, p.accent);
+        let greet = format!("{} {}", i18n.t("greeting_default"), self.cfg.user_name.trim());
+        self.renderer.draw_text(
+            &greet,
+            rect(px + 26.0, py, (pw - 86.0).max(40.0), ph),
+            TextStyle::Caption,
+            p.text_primary,
+            TextAlign::Left,
+            true,
+        );
+        self.renderer.draw_text(
+            "15:17",
+            rect(pill_r.right - 54.0, py, 42.0, ph),
+            TextStyle::Micro,
+            p.text_secondary,
+            TextAlign::Right,
+            true,
+        );
+    }
+
+    fn draw_label(&self, x: f32, y: f32, text: &str, color: Color) {
+        self.renderer.draw_text(
+            text,
+            rect(x, y, 172.0, 30.0),
+            TextStyle::Body,
+            color,
+            TextAlign::Left,
+            true,
+        );
+    }
+
+    fn draw_button(&self, r: D2D_RECT_F, label: &str, active: bool, danger: bool, p: &ThemePalette) {
+        let hovered = is_hov(self.hover_pos, r);
+        let bg = if danger {
+            p.danger
+        } else if active {
+            p.accent
+        } else if hovered {
+            p.surface_hover
+        } else {
+            p.surface
+        };
+        let fg = if danger {
+            Color::from_rgb(255, 255, 255)
+        } else if active {
+            p.accent_text
+        } else {
+            p.text_primary
+        };
+        self.renderer.fill_rounded_rect(r, 8.0, bg);
+        if !active && !danger {
+            self.renderer.stroke_rounded_rect(r, 8.0, 1.0, p.border);
+        }
+        self.renderer
+            .draw_text(label, r, TextStyle::Caption, fg, TextAlign::Center, true);
+    }
+
+    fn draw_order_btn(&self, r: D2D_RECT_F, label: &str, enabled: bool, p: &ThemePalette) {
+        let hovered = enabled && is_hov_in_clip(self.hover_pos, r, self.content_clip);
+        let bg = if hovered {
+            p.surface_hover
+        } else {
+            p.background.with_alpha(0.5)
+        };
+        let fg = if enabled {
+            p.text_primary
+        } else {
+            p.text_secondary.with_alpha(0.32)
+        };
+        self.renderer.fill_rounded_rect(r, 6.0, bg);
+        self.renderer.stroke_rounded_rect(
+            r,
+            6.0,
+            1.0,
+            if enabled {
+                p.border
+            } else {
+                p.border.with_alpha(0.3)
+            },
+        );
+        self.renderer
+            .draw_text(label, r, TextStyle::BodyMedium, fg, TextAlign::Center, true);
+    }
+
+    fn draw_switch(&self, r: D2D_RECT_F, on: bool, enabled: bool, p: &ThemePalette) {
+        let alpha = if enabled { 1.0 } else { 0.45 };
+        let track_bg = if on {
+            p.accent.with_alpha(alpha)
+        } else {
+            p.surface_hover.with_alpha(alpha)
+        };
+        let radius = (r.bottom - r.top) * 0.5;
+        self.renderer.fill_rounded_rect(r, radius, track_bg);
+        if !on {
+            self.renderer
+                .stroke_rounded_rect(r, radius, 1.0, p.border.with_alpha(alpha));
+        }
+        let thumb_r = radius - 3.0;
+        let thumb_x = if on {
+            r.right - radius
+        } else {
+            r.left + radius
+        };
+        let thumb_col = if on {
+            p.accent_text.with_alpha(alpha)
+        } else {
+            p.text_primary.with_alpha(alpha)
+        };
+        self.renderer
+            .fill_circle(thumb_x, r.top + radius, thumb_r, thumb_col);
+    }
+
+    fn draw_segmented_row<T: Copy + PartialEq>(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        options: &[(&str, T)],
+        current: T,
+        make_action: impl Fn(T) -> SettingAction,
+        p: &ThemePalette,
+    ) {
+        self.draw_label(x, y, label, p.text_secondary);
+        let seg_x = x + 180.0;
+        let seg_w = (w - 180.0).max(160.0);
+        let container = rect(seg_x, y, seg_w, 32.0);
+        self.renderer.fill_rounded_rect(container, 9.0, p.surface);
+        self.renderer
+            .stroke_rounded_rect(container, 9.0, 1.0, p.border);
+
+        let n = options.len().max(1) as f32;
+        let pad = 3.0;
+        let item_w = (seg_w - pad * 2.0) / n;
+        for (i, (lbl, val)) in options.iter().enumerate() {
+            let ir = rect(seg_x + pad + i as f32 * item_w, y + pad, item_w, 32.0 - pad * 2.0);
+            let active = *val == current;
+            let hovered = is_hov_in_clip(self.hover_pos, ir, self.content_clip);
+            if active {
+                self.renderer.fill_rounded_rect(ir, 6.5, p.accent);
+            } else if hovered {
+                self.renderer
+                    .fill_rounded_rect(ir, 6.5, p.surface_hover.with_alpha(0.7));
+            }
+            self.renderer.draw_text(
+                lbl,
+                ir,
+                TextStyle::Caption,
+                if active {
+                    p.accent_text
+                } else if hovered {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                },
+                TextAlign::Center,
+                true,
+            );
+            self.hits.push(HitItem {
+                rect: ir,
+                action: make_action(*val),
+                in_content: true,
+            });
+        }
+    }
+
+    fn draw_toggle_row(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        hint: Option<&str>,
+        value: bool,
+        action: SettingAction,
+        p: &ThemePalette,
+    ) {
+        if let Some(sub) = hint {
+            self.renderer.draw_text(
+                label,
+                rect(x, y, w - 64.0, 20.0),
+                TextStyle::BodyMedium,
+                p.text_primary,
+                TextAlign::Left,
+                true,
+            );
+            self.renderer.draw_text(
+                sub,
+                rect(x, y + 19.0, w - 64.0, 16.0),
+                TextStyle::Micro,
+                p.text_secondary,
+                TextAlign::Left,
+                true,
+            );
+        } else {
+            self.renderer.draw_text(
+                label,
+                rect(x, y, w - 64.0, 28.0),
+                TextStyle::Body,
+                p.text_primary,
+                TextAlign::Left,
+                true,
+            );
+        }
+        let sw_y = if hint.is_some() { y + 7.0 } else { y + 3.0 };
+        let tr = rect(x + w - 42.0, sw_y, 40.0, 22.0);
+        self.draw_switch(tr, value, true, p);
+        self.hits.push(HitItem {
+            rect: rect(x + w - 52.0, sw_y - 4.0, 54.0, 30.0),
+            action,
+            in_content: true,
+        });
+    }
+
+    fn draw_slider_row(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        value_txt: &str,
+        norm: f32,
+        kind: SliderKind,
+        p: &ThemePalette,
+    ) -> f32 {
+        let norm = norm.clamp(0.0, 1.0);
+        self.draw_label(x, y, label, p.text_secondary);
+
+        let val_w = 64.0;
+        let track_left = x + 180.0;
+        let track_w = (w - 180.0 - val_w - 12.0).max(90.0);
+        let cy = y + 15.0;
+
+        // Track background
+        self.renderer
+            .fill_rounded_rect(rect(track_left, cy - 2.5, track_w, 5.0), 2.5, p.surface_hover);
+        // Active fill
+        let fill_w = (track_w * norm).max(4.0);
+        self.renderer
+            .fill_rounded_rect(rect(track_left, cy - 2.5, fill_w, 5.0), 2.5, p.accent);
+        // Thumb
+        let thumb_x = track_left + track_w * norm;
+        let is_dragging = self
+            .active_drag
+            .as_ref()
+            .map(|d| d.kind == kind)
+            .unwrap_or(false);
+        let hit_r = rect(track_left - 8.0, y + 2.0, track_w + 16.0, 26.0);
+        let hovered = is_dragging || is_hov_in_clip(self.hover_pos, hit_r, self.content_clip);
+        let thumb_rad = if hovered { 7.5 } else { 6.5 };
+        self.renderer.fill_circle(thumb_x, cy, thumb_rad, p.text_primary);
+        self.renderer
+            .stroke_circle(thumb_x, cy, thumb_rad, 1.5, p.accent);
+
+        // Value readout
+        self.renderer.draw_text(
+            value_txt,
+            rect(x + w - val_w, y, val_w, 30.0),
+            TextStyle::Caption,
+            p.text_primary,
+            TextAlign::Right,
+            true,
+        );
+
+        self.hits.push(HitItem {
+            rect: hit_r,
+            action: SettingAction::Slider {
+                kind,
+                track_left,
+                track_w,
+            },
+            in_content: true,
+        });
+        y + 36.0
+    }
+
+    fn draw_text_box(
+        &self,
+        ir: D2D_RECT_F,
+        value: &str,
+        focused: bool,
+        swatch: Option<Color>,
+        p: &ThemePalette,
+    ) {
+        self.renderer.fill_rounded_rect(ir, 8.0, p.surface);
+        self.renderer.stroke_rounded_rect(
+            ir,
+            8.0,
+            if focused { 1.6 } else { 1.0 },
+            if focused { p.accent } else { p.border },
+        );
+        let mut text_left = ir.left + 10.0;
+        if let Some(col) = swatch {
+            let sr = rect(ir.left + 8.0, ir.top + 7.0, 18.0, 18.0);
+            self.renderer.fill_rounded_rect(sr, 5.0, col);
+            self.renderer.stroke_rounded_rect(sr, 5.0, 1.0, p.border);
+            text_left = sr.right + 8.0;
+        }
+        let display = if focused {
+            format!("{value}|")
+        } else {
+            value.to_string()
+        };
+        self.renderer.draw_text(
+            &display,
+            rect(text_left, ir.top, (ir.right - text_left - 10.0).max(20.0), 32.0),
+            TextStyle::Body,
+            p.text_primary,
+            TextAlign::Left,
+            true,
+        );
+    }
+
+    fn draw_text_input_row(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        value: &str,
+        focused: bool,
+        field: TextFieldFocus,
+        swatch: Option<Color>,
+        p: &ThemePalette,
+    ) {
+        self.draw_label(x, y, label, p.text_secondary);
+        let ir = rect(x + 180.0, y, (w - 180.0).max(140.0), 32.0);
+        self.draw_text_box(ir, value, focused, swatch, p);
+        self.hits.push(HitItem {
+            rect: ir,
+            action: SettingAction::FocusField(field),
+            in_content: true,
+        });
+    }
+
+    fn apply_slider(&mut self, kind: SliderKind, track_left: f32, track_w: f32, mouse_x: f32) {
+        let t = ((mouse_x - track_left) / track_w.max(1.0)).clamp(0.0, 1.0);
+        match kind {
+            SliderKind::Opacity => {
+                self.cfg.opacity = ((0.60 + t * 0.40) * 100.0).round() / 100.0;
+            }
+            SliderKind::PillRadius => {
+                self.cfg.pill_corner_radius = (4.0 + t * 24.0).round();
+            }
+            SliderKind::PanelRadius => {
+                self.cfg.panel_corner_radius = (6.0 + t * 34.0).round();
+            }
+            SliderKind::BorderWidth => {
+                self.cfg.border_width = (t * 3.0 * 2.0).round() / 2.0;
+            }
+            SliderKind::PillWidth => {
+                self.cfg.pill_width = ((180.0 + t * 240.0) / 4.0).round() * 4.0;
+            }
+            SliderKind::PillHeight => {
+                self.cfg.pill_height = ((28.0 + t * 28.0) / 2.0).round() * 2.0;
+            }
+            SliderKind::PanelWidth => {
+                self.cfg.panel_width = ((440.0 + t * 180.0) / 4.0).round() * 4.0;
+            }
+            SliderKind::PanelHeight => {
+                self.cfg.panel_height = ((240.0 + t * 100.0) / 4.0).round() * 4.0;
+            }
+            SliderKind::AnimSpeed => {
+                self.cfg.animation_speed = ((0.45 + t * 1.75) * 20.0).round() / 20.0;
+            }
+            SliderKind::TopOffset => {
+                self.cfg.top_offset = (t * 60.0).round();
+            }
+            SliderKind::HorizontalOffset => {
+                self.cfg.horizontal_offset = (((-240.0 + t * 480.0) / 4.0).round()) * 4.0;
+            }
+            SliderKind::HoverTriggerWidth => {
+                self.cfg.hover_trigger_width = ((120.0 + t * 440.0) / 10.0).round() * 10.0;
+            }
+            SliderKind::HoverOpenDelay => {
+                self.cfg.hover_open_delay_ms = ((t * 500.0 / 10.0).round() * 10.0) as u32;
+            }
+            SliderKind::HoverCloseDelay => {
+                self.cfg.hover_close_delay_ms = (((100.0 + t * 1100.0) / 20.0).round() * 20.0) as u32;
+            }
+            SliderKind::NotifPeekDuration => {
+                self.cfg.notif_peek_duration_secs = (2.0 + t * 10.0).round() as u32;
+            }
+        }
+    }
+
+    fn handle_click(&mut self, x: f32, y: f32) {
+        let mut clicked = None;
+        for h in &self.hits {
+            if h.in_content && !point_in_rect(x, y, self.content_clip) {
+                continue;
+            }
+            if point_in_rect(x, y, h.rect) {
+                clicked = Some(h.action.clone());
+                break;
+            }
+        }
+
+        let Some(action) = clicked else {
+            self.focus = TextFieldFocus::None;
+            self.reset_armed = false;
+            self.render();
+            return;
+        };
+
+        if !matches!(action, SettingAction::ResetDefaults) {
+            self.reset_armed = false;
+        }
+
+        let mut reload_plugins = false;
+        let mut weather_changed = false;
+
+        match action {
+            SettingAction::SelectCategory(cat) => {
+                if self.category != cat {
+                    self.category = cat;
+                    self.scroll_y = 0.0;
+                }
+                self.focus = TextFieldFocus::None;
+            }
+            SettingAction::FocusField(f) => {
+                self.focus = f;
+            }
+            SettingAction::SetGreetingMode(m) => self.cfg.greeting_mode = m,
+            SettingAction::SetLanguage(lang) => {
+                self.cfg.language = lang;
+                self.i18n = I18n::load(&self.cfg.language);
+            }
+            SettingAction::ToggleAutostart => {
+                self.cfg.autostart = !self.cfg.autostart;
+                self.cfg.apply_autostart();
+            }
+            SettingAction::OpenConfigFile => {
+                let path = AppConfig::config_path();
+                let _ = self.cfg.save();
+                shell_open(&path.to_string_lossy());
+                return;
+            }
+            SettingAction::ResetDefaults => {
+                if !self.reset_armed {
+                    self.reset_armed = true;
+                    self.render();
+                    return;
+                }
+                self.reset_armed = false;
+                self.cfg = AppConfig::default();
+                self.i18n = I18n::load(&self.cfg.language);
+                self.accent_hex_buf.clear();
+                sync_titlebar_theme(self.hwnd, self.cfg.color_mode);
+                reload_plugins = true;
+                weather_changed = true;
+            }
+            SettingAction::SetTheme(t) => self.cfg.theme_preset = t,
+            SettingAction::SetColorMode(m) => {
+                self.cfg.color_mode = m;
+                sync_titlebar_theme(self.hwnd, m);
+            }
+            SettingAction::SetAccent(hex) => {
+                self.accent_hex_buf = hex.clone().unwrap_or_default();
+                self.cfg.custom_colors.accent = hex;
+            }
+            SettingAction::Slider {
+                kind,
+                track_left,
+                track_w,
+            } => {
+                self.focus = TextFieldFocus::None;
+                self.apply_slider(kind, track_left, track_w, x);
+                self.active_drag = Some(ActiveDrag {
+                    kind,
+                    track_left,
+                    track_w,
+                });
+                unsafe {
+                    let _ = SetCapture(self.hwnd);
+                }
+            }
+            SettingAction::SetAnimProfile(p) => self.cfg.animation_profile = p,
+            SettingAction::SetTabTransition(t) => self.cfg.tab_transition = t,
+            SettingAction::ToggleSmoothMetrics => {
+                self.cfg.smooth_metrics = !self.cfg.smooth_metrics;
+            }
+            SettingAction::SetDisplayMode(m) => self.cfg.display_mode = m,
+            SettingAction::ToggleHideFullscreen => {
+                self.cfg.hide_in_fullscreen = !self.cfg.hide_in_fullscreen;
+            }
+            SettingAction::ToggleHideMaximized => {
+                self.cfg.hide_when_maximized = !self.cfg.hide_when_maximized;
+            }
+            SettingAction::ToggleShowSeconds => {
+                self.cfg.show_seconds = !self.cfg.show_seconds;
+            }
+            SettingAction::ToggleSystemInPill => {
+                self.cfg.show_system_in_pill = !self.cfg.show_system_in_pill;
+            }
+            SettingAction::ToggleSmartDefaultTab => {
+                self.cfg.smart_default_tab = !self.cfg.smart_default_tab;
+            }
+            SettingAction::CycleMonitor => {
+                self.cfg.monitor_index = (self.cfg.monitor_index + 1) % self.monitor_count.max(1);
+            }
+            SettingAction::ToggleModule(tab) => self.cfg.toggle_tab(tab),
+            SettingAction::MoveModule(tab, d) => self.cfg.move_tab(tab, d),
+            SettingAction::ResetTabOrder => self.cfg.reset_tab_order(),
+            SettingAction::ApplyWeatherCity => {
+                self.focus = TextFieldFocus::None;
+                weather_changed = true;
+            }
+            SettingAction::SetTempUnit(u) => self.cfg.temp_unit = u,
+            SettingAction::TogglePlugin(id) => {
+                if let Some(pos) = self.cfg.disabled_plugins.iter().position(|x| x == &id) {
+                    self.cfg.disabled_plugins.remove(pos);
+                } else {
+                    self.cfg.disabled_plugins.push(id.clone());
+                }
+                if id == "battery-devices" {
+                    self.cfg.peripherals_enabled = !self.cfg.disabled_plugins.contains(&id);
+                }
+                for item in &mut self.plugins {
+                    if item.id == id {
+                        item.enabled = !self.cfg.disabled_plugins.contains(&id);
+                    }
+                }
+                reload_plugins = true;
+            }
+            SettingAction::TogglePeripheralsEnabled => {
+                self.cfg.peripherals_enabled = !self.cfg.peripherals_enabled;
+                if self.cfg.peripherals_enabled {
+                    self.cfg
+                        .disabled_plugins
+                        .retain(|x| x != "battery-devices");
+                } else if !self
+                    .cfg
+                    .disabled_plugins
+                    .iter()
+                    .any(|x| x == "battery-devices")
+                {
+                    self.cfg.disabled_plugins.push("battery-devices".to_string());
+                }
+                for item in &mut self.plugins {
+                    if item.id == "battery-devices" {
+                        item.enabled = self.cfg.peripherals_enabled;
+                    }
+                }
+                reload_plugins = true;
+            }
+            SettingAction::TogglePeripheralMouse => {
+                self.cfg.peripherals_mouse = !self.cfg.peripherals_mouse;
+            }
+            SettingAction::TogglePeripheralHeadset => {
+                self.cfg.peripherals_headset = !self.cfg.peripherals_headset;
+            }
+            SettingAction::TogglePeripheralKeyboard => {
+                self.cfg.peripherals_keyboard = !self.cfg.peripherals_keyboard;
+            }
+            SettingAction::ReloadPlugins => reload_plugins = true,
+            SettingAction::OpenPluginsFolder => {
+                let dir = PluginManager::primary_plugins_dir();
+                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                return;
+            }
+            SettingAction::OpenGithub => {
+                shell_open("https://github.com/efetemel");
+                return;
+            }
+        }
+
+        let _ = self.cfg.save();
+        self.emit(reload_plugins, weather_changed, false);
+        self.render();
+    }
+
+    fn handle_mouse_move(&mut self, x: f32, y: f32) {
+        self.hover_pos = Some((x, y));
+        if let Some(drag) = self.active_drag.as_ref() {
+            let (kind, left, width) = (drag.kind, drag.track_left, drag.track_w);
+            self.apply_slider(kind, left, width, x);
+            self.emit(false, false, false);
+        }
+        self.render();
+    }
+
+    fn handle_mouse_up(&mut self) {
+        if self.active_drag.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let _ = self.cfg.save();
+            self.emit(false, false, false);
+            self.render();
+        }
+    }
+
+    fn handle_wheel(&mut self, delta: i32) {
+        let step = -(delta as f32 / 120.0) * 44.0;
+        self.scroll_y += step;
+        self.clamp_scroll();
+        self.render();
+    }
+
+    fn handle_char(&mut self, ch: char) {
+        if self.focus == TextFieldFocus::None {
+            return;
+        }
+
+        if ch == '\r' || ch == '\n' {
+            let weather_changed = self.focus == TextFieldFocus::City;
+            if self.focus == TextFieldFocus::AccentHex {
+                if self.accent_hex_buf.trim().is_empty() {
+                    self.cfg.custom_colors.accent = None;
+                } else if Color::from_hex(&self.accent_hex_buf).is_some() {
+                    let normalized = if self.accent_hex_buf.starts_with('#') {
+                        self.accent_hex_buf.to_uppercase()
+                    } else {
+                        format!("#{}", self.accent_hex_buf.to_uppercase())
+                    };
+                    self.accent_hex_buf = normalized.clone();
+                    self.cfg.custom_colors.accent = Some(normalized);
+                }
+            }
+            self.focus = TextFieldFocus::None;
+            let _ = self.cfg.save();
+            self.emit(false, weather_changed, false);
+            self.render();
+            return;
+        }
+
+        let max_len = match self.focus {
+            TextFieldFocus::AccentHex => 7,
+            TextFieldFocus::CustomGreeting => 40,
+            _ => 28,
+        };
+
+        let target = match self.focus {
+            TextFieldFocus::UserName => &mut self.cfg.user_name,
+            TextFieldFocus::CustomGreeting => &mut self.cfg.custom_greeting,
+            TextFieldFocus::AccentHex => &mut self.accent_hex_buf,
+            TextFieldFocus::City => &mut self.cfg.weather_city,
+            TextFieldFocus::None => return,
+        };
+
+        if ch == '\u{8}' {
+            target.pop();
+        } else if !ch.is_control() && target.chars().count() < max_len {
+            if self.focus == TextFieldFocus::AccentHex {
+                if ch == '#' || ch.is_ascii_hexdigit() {
+                    target.push(ch.to_ascii_uppercase());
+                }
+            } else {
+                target.push(ch);
+            }
+        }
+
+        if self.focus == TextFieldFocus::AccentHex {
+            if self.accent_hex_buf.trim().is_empty() {
+                self.cfg.custom_colors.accent = None;
+            } else if Color::from_hex(&self.accent_hex_buf).is_some() {
+                let normalized = if self.accent_hex_buf.starts_with('#') {
+                    self.accent_hex_buf.clone()
+                } else {
+                    format!("#{}", self.accent_hex_buf)
+                };
+                self.cfg.custom_colors.accent = Some(normalized);
+            }
+        }
+
+        let _ = self.cfg.save();
+        self.emit(false, false, false);
+        self.render();
+    }
+}
+
+fn shell_open(target: &str) {
+    let target_w = HSTRING::from(target);
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &target_w,
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn point_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+fn is_hov(hover: Option<(f32, f32)>, r: D2D_RECT_F) -> bool {
+    hover.map(|(x, y)| point_in_rect(x, y, r)).unwrap_or(false)
+}
+
+fn is_hov_in_clip(hover: Option<(f32, f32)>, r: D2D_RECT_F, clip: D2D_RECT_F) -> bool {
+    hover
+        .map(|(x, y)| point_in_rect(x, y, clip) && point_in_rect(x, y, r))
+        .unwrap_or(false)
+}
+
+unsafe extern "system" fn settings_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsWindowState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let state = &mut *ptr;
+
+    match msg {
+        WM_PAINT => {
+            let _ = ValidateRect(hwnd, None);
+            state.render();
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            let w = (lparam.0 & 0xFFFF) as u32;
+            let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            if w > 0 && h > 0 {
+                let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                state.dpi_scale = dpi;
+                state.width = w as f32 / dpi;
+                state.height = h as f32 / dpi;
+                let _ = state.renderer.resize(w, h, dpi);
+                state.clamp_scroll();
+                state.render();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / state.dpi_scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / state.dpi_scale;
+            state.handle_mouse_move(x, y);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32 / state.dpi_scale;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / state.dpi_scale;
+            state.handle_click(x, y);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            state.handle_mouse_up();
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            state.handle_wheel(delta);
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                state.handle_char(ch);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 == 0x1B {
+                if state.focus != TextFieldFocus::None {
+                    state.focus = TextFieldFocus::None;
+                    state.render();
+                } else {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let weather_changed = state.focus == TextFieldFocus::City;
+            state.emit(false, weather_changed, true);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

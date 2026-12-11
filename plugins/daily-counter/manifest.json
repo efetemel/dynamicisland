@@ -1,0 +1,8 @@
+{
+  "id": "daily-counter",
+  "name": "Günlük Hedef Sayacı",
+  "description": "Gün içi su, görev veya çalışma seansı sayacı. Kendi aracınızı yazmak için örnek eklenti.",
+  "version": "1.0.0",
+  "author": "Dynamic Island",
+  "tick_ms": 5000
+}
