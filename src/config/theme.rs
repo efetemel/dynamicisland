@@ -12,14 +12,16 @@ pub enum ThemePreset {
     Mediterranean,
     ForestAmber,
     Terracotta,
+    LiquidGlass,
 }
 
 impl ThemePreset {
-    pub const ALL: [ThemePreset; 4] = [
+    pub const ALL: [ThemePreset; 5] = [
         ThemePreset::Obsidian,
         ThemePreset::Mediterranean,
         ThemePreset::ForestAmber,
         ThemePreset::Terracotta,
+        ThemePreset::LiquidGlass,
     ];
 
     pub fn i18n_key(&self) -> &'static str {
@@ -28,6 +30,7 @@ impl ThemePreset {
             ThemePreset::Mediterranean => "theme_mediterranean",
             ThemePreset::ForestAmber => "theme_forest",
             ThemePreset::Terracotta => "theme_terracotta",
+            ThemePreset::LiquidGlass => "theme_liquid_glass",
         }
     }
 }
@@ -328,6 +331,38 @@ impl ThemePalette {
                 chart_down: Color::from_rgb(194, 118, 42),
                 chart_up: Color::from_rgb(194, 78, 46),
             },
+
+            // 5. Liquid Glass — iOS-inspired translucent crystal glass with high-contrast legibility
+            (ThemePreset::LiquidGlass, ColorMode::Dark) => Self {
+                background: Color::from_rgba(16, 22, 34, 0.80),
+                surface: Color::from_rgba(30, 40, 58, 0.78),
+                surface_hover: Color::from_rgba(46, 60, 86, 0.86),
+                border: Color::from_rgba(210, 228, 255, 0.28),
+                text_primary: Color::from_rgb(245, 249, 255),
+                text_secondary: Color::from_rgb(168, 186, 212),
+                accent: Color::from_rgb(104, 196, 255),
+                accent_text: Color::from_rgb(12, 20, 32),
+                success: Color::from_rgb(82, 224, 152),
+                warning: Color::from_rgb(255, 198, 86),
+                danger: Color::from_rgb(255, 108, 104),
+                chart_down: Color::from_rgb(104, 196, 255),
+                chart_up: Color::from_rgb(255, 178, 106),
+            },
+            (ThemePreset::LiquidGlass, ColorMode::Light) => Self {
+                background: Color::from_rgba(228, 237, 248, 0.84),
+                surface: Color::from_rgba(255, 255, 255, 0.78),
+                surface_hover: Color::from_rgba(212, 225, 244, 0.88),
+                border: Color::from_rgba(116, 146, 186, 0.36),
+                text_primary: Color::from_rgb(16, 24, 38),
+                text_secondary: Color::from_rgb(76, 92, 118),
+                accent: Color::from_rgb(0, 122, 255),
+                accent_text: Color::from_rgb(255, 255, 255),
+                success: Color::from_rgb(28, 168, 98),
+                warning: Color::from_rgb(212, 138, 24),
+                danger: Color::from_rgb(218, 62, 58),
+                chart_down: Color::from_rgb(0, 122, 255),
+                chart_up: Color::from_rgb(232, 114, 52),
+            },
         };
 
         if let Some(c) = custom.background.as_deref().and_then(Color::from_hex) {
@@ -349,7 +384,11 @@ impl ThemePalette {
             p.border = c;
         }
 
-        p.background = p.background.with_alpha(opacity.clamp(0.55, 1.0));
+        if preset == ThemePreset::LiquidGlass {
+            p.background = p.background.with_alpha((p.background.a * opacity.clamp(0.55, 1.0)).clamp(0.42, 0.88));
+        } else {
+            p.background = p.background.with_alpha(opacity.clamp(0.55, 1.0));
+        }
         p
     }
 }
@@ -393,5 +432,29 @@ mod tests {
         assert!(card_bg.r > card_bg.b);
         assert!(lyrics_bg2.r > lyrics_bg2.b);
         assert!(accent.r > accent.b);
+    }
+
+    #[test]
+    fn liquid_glass_has_strong_text_surface_contrast() {
+        let dark = ThemePalette::resolve(
+            ThemePreset::LiquidGlass,
+            ColorMode::Dark,
+            0.95,
+            &CustomColors::default(),
+        );
+        assert!(
+            (dark.text_primary.luminance() - dark.surface.luminance()).abs() > 0.65,
+            "Dark Liquid Glass must have crisp contrast between text and surface"
+        );
+        let light = ThemePalette::resolve(
+            ThemePreset::LiquidGlass,
+            ColorMode::Light,
+            0.95,
+            &CustomColors::default(),
+        );
+        assert!(
+            (light.surface.luminance() - light.text_primary.luminance()).abs() > 0.65,
+            "Light Liquid Glass must have crisp contrast between text and surface"
+        );
     }
 }

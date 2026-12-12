@@ -9,6 +9,7 @@ use crate::ui::icons;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -25,6 +26,172 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const SETTINGS_CLASS: PCWSTR = w!("DynamicIslandSettingsWindow");
+
+const CITY_PRESETS: &[&str] = &[
+    "Istanbul",
+    "Ankara",
+    "Izmir",
+    "Bursa",
+    "Antalya",
+    "Samsun",
+    "Adana",
+    "Adiyaman",
+    "Afyonkarahisar",
+    "Agri",
+    "Aksaray",
+    "Amasya",
+    "Ardahan",
+    "Artvin",
+    "Aydin",
+    "Balikesir",
+    "Bartin",
+    "Batman",
+    "Bayburt",
+    "Bilecik",
+    "Bingol",
+    "Bitlis",
+    "Bolu",
+    "Burdur",
+    "Canakkale",
+    "Cankiri",
+    "Corum",
+    "Denizli",
+    "Diyarbakir",
+    "Duzce",
+    "Edirne",
+    "Elazig",
+    "Erzincan",
+    "Erzurum",
+    "Eskisehir",
+    "Gaziantep",
+    "Giresun",
+    "Gumushane",
+    "Hakkari",
+    "Hatay",
+    "Igdir",
+    "Isparta",
+    "Kahramanmaras",
+    "Karabuk",
+    "Karaman",
+    "Kars",
+    "Kastamonu",
+    "Kayseri",
+    "Kilis",
+    "Kirikkale",
+    "Kirklareli",
+    "Kirsehir",
+    "Kocaeli",
+    "Konya",
+    "Kutahya",
+    "Malatya",
+    "Manisa",
+    "Mardin",
+    "Mersin",
+    "Mugla",
+    "Mus",
+    "Nevsehir",
+    "Nigde",
+    "Ordu",
+    "Osmaniye",
+    "Rize",
+    "Sakarya",
+    "Sanliurfa",
+    "Siirt",
+    "Sinop",
+    "Sirnak",
+    "Sivas",
+    "Tekirdag",
+    "Tokat",
+    "Trabzon",
+    "Tunceli",
+    "Usak",
+    "Van",
+    "Yalova",
+    "Yozgat",
+    "Zonguldak",
+    "London",
+    "Berlin",
+    "Paris",
+    "Amsterdam",
+    "New York",
+    "Tokyo",
+];
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = match h as u32 {
+        0..=59 => (c, x, 0.0),
+        60..=119 => (x, c, 0.0),
+        120..=179 => (0.0, c, x),
+        180..=239 => (0.0, x, c),
+        240..=299 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (
+        ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn rgb_to_hsv(c: Color) -> (f32, f32, f32) {
+    let max_c = c.r.max(c.g).max(c.b);
+    let min_c = c.r.min(c.g).min(c.b);
+    let delta = max_c - min_c;
+    let h = if delta < 0.0001 {
+        0.0
+    } else if (max_c - c.r).abs() < 0.0001 {
+        60.0 * (((c.g - c.b) / delta).rem_euclid(6.0))
+    } else if (max_c - c.g).abs() < 0.0001 {
+        60.0 * (((c.b - c.r) / delta) + 2.0)
+    } else {
+        60.0 * (((c.r - c.g) / delta) + 4.0)
+    };
+    let s = if max_c > 0.0001 { delta / max_c } else { 0.0 };
+    (h.rem_euclid(360.0), s.clamp(0.0, 1.0), max_c.clamp(0.0, 1.0))
+}
+
+fn build_sv_bitmap(renderer: &D2DRenderer, hue: f32) -> Option<ID2D1Bitmap1> {
+    let w = 192u32;
+    let h = 104u32;
+    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..h {
+        let v = 1.0 - (y as f32 / (h - 1) as f32);
+        for x in 0..w {
+            let s = x as f32 / (w - 1) as f32;
+            let (r, g, b) = hsv_to_rgb(hue, s, v);
+            let off = ((y * w + x) * 4) as usize;
+            bgra[off] = b;
+            bgra[off + 1] = g;
+            bgra[off + 2] = r;
+            bgra[off + 3] = 255;
+        }
+    }
+    renderer.create_bitmap_from_bgra(w, h, &bgra)
+}
+
+fn build_hue_bitmap(renderer: &D2DRenderer) -> Option<ID2D1Bitmap1> {
+    let w = 192u32;
+    let h = 14u32;
+    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+    for x in 0..w {
+        let hue = (x as f32 / (w - 1) as f32) * 360.0;
+        let (r, g, b) = hsv_to_rgb(hue, 1.0, 1.0);
+        for y in 0..h {
+            let off = ((y * w + x) * 4) as usize;
+            bgra[off] = b;
+            bgra[off + 1] = g;
+            bgra[off + 2] = r;
+            bgra[off + 3] = 255;
+        }
+    }
+    renderer.create_bitmap_from_bgra(w, h, &bgra)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsCategory {
@@ -70,7 +237,6 @@ enum TextFieldFocus {
     UserName,
     CustomGreeting,
     AccentHex,
-    City,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +270,9 @@ enum SettingAction {
     SetTheme(ThemePreset),
     SetColorMode(ColorMode),
     SetAccent(Option<String>),
+    ToggleColorPicker,
+    ColorSvDrag { rect: D2D_RECT_F },
+    ColorHueDrag { rect: D2D_RECT_F },
     Slider {
         kind: SliderKind,
         track_left: f32,
@@ -117,12 +286,15 @@ enum SettingAction {
     ToggleHideMaximized,
     ToggleShowSeconds,
     ToggleSystemInPill,
+    ToggleMediaFilterSocial,
+    ToggleMediaIgnoreBrowsers,
     ToggleSmartDefaultTab,
     CycleMonitor,
     ToggleModule(IslandTab),
     MoveModule(IslandTab, isize),
     ResetTabOrder,
-    ApplyWeatherCity,
+    ToggleCityDropdown,
+    SelectWeatherCity(String),
     SetTempUnit(TempUnit),
     TogglePlugin(String),
     TogglePeripheralsEnabled,
@@ -140,10 +312,14 @@ struct HitItem {
     in_content: bool,
 }
 
-struct ActiveDrag {
-    kind: SliderKind,
-    track_left: f32,
-    track_w: f32,
+enum ActiveDrag {
+    Slider {
+        kind: SliderKind,
+        track_left: f32,
+        track_w: f32,
+    },
+    ColorSv(D2D_RECT_F),
+    ColorHue(D2D_RECT_F),
 }
 
 #[derive(Clone)]
@@ -171,6 +347,16 @@ pub struct SettingsWindowState {
     category: SettingsCategory,
     focus: TextFieldFocus,
     accent_hex_buf: String,
+    color_picker_open: bool,
+    picker_h: f32,
+    picker_s: f32,
+    picker_v: f32,
+    cached_sv_hue: f32,
+    sv_bmp: Option<ID2D1Bitmap1>,
+    hue_bmp: Option<ID2D1Bitmap1>,
+    city_dropdown_open: bool,
+    city_dropdown_scroll: usize,
+    city_dropdown_rect: D2D_RECT_F,
     reset_armed: bool,
     scroll_y: f32,
     content_height: f32,
@@ -268,6 +454,15 @@ pub fn open_settings_window(
             .accent
             .clone()
             .unwrap_or_default();
+        let init_col = cfg
+            .custom_colors
+            .accent
+            .as_deref()
+            .and_then(Color::from_hex)
+            .unwrap_or_else(|| cfg.palette().accent);
+        let (ph, ps, pv) = rgb_to_hsv(init_col);
+        let hue_bmp = build_hue_bitmap(&renderer);
+        let sv_bmp = build_sv_bitmap(&renderer, ph);
 
         let state = Box::new(SettingsWindowState {
             hwnd,
@@ -278,6 +473,16 @@ pub fn open_settings_window(
             category: SettingsCategory::General,
             focus: TextFieldFocus::None,
             accent_hex_buf,
+            color_picker_open: false,
+            picker_h: ph,
+            picker_s: ps,
+            picker_v: pv,
+            cached_sv_hue: ph,
+            sv_bmp,
+            hue_bmp,
+            city_dropdown_open: false,
+            city_dropdown_scroll: 0,
+            city_dropdown_rect: rect(0.0, 0.0, 0.0, 0.0),
             reset_armed: false,
             scroll_y: 0.0,
             content_height: 0.0,
@@ -617,7 +822,8 @@ impl SettingsWindowState {
                         in_content: true,
                     });
                 }
-                y += 84.0;
+                let preset_rows = (ThemePreset::ALL.len() + 1) / 2;
+                y += preset_rows as f32 * 38.0 + 8.0;
 
                 // Accent Swatches
                 self.draw_label(cx, y, i18n.t("lbl_custom_accent"), dim);
@@ -651,20 +857,104 @@ impl SettingsWindowState {
                 }
                 y += 40.0;
 
-                // Custom Hex Accent Input
-                let hex_preview = Color::from_hex(&self.accent_hex_buf);
-                self.draw_text_input_row(
-                    cx,
-                    y,
-                    cw,
-                    i18n.t("lbl_custom_accent_hex"),
+                // Custom Hex Accent Input + Native Color Picker button
+                let hex_preview = Color::from_hex(&self.accent_hex_buf).or(Some(accent));
+                let pick_w = 74.0;
+                self.draw_label(cx, y, i18n.t("lbl_custom_accent_hex"), dim);
+                let hex_ir = rect(cx + 180.0, y, (cw - 180.0 - pick_w - 8.0).max(110.0), 32.0);
+                self.draw_text_box(
+                    hex_ir,
                     &self.accent_hex_buf.clone(),
                     self.focus == TextFieldFocus::AccentHex,
-                    TextFieldFocus::AccentHex,
                     hex_preview,
                     &palette,
                 );
-                y += 50.0;
+                self.hits.push(HitItem {
+                    rect: hex_ir,
+                    action: SettingAction::FocusField(TextFieldFocus::AccentHex),
+                    in_content: true,
+                });
+
+                let pick_r = rect(hex_ir.right + 8.0, y, pick_w, 32.0);
+                self.draw_button(pick_r, "", self.color_picker_open, false, &palette);
+                let pick_fg = if self.color_picker_open { palette.accent_text } else { fg };
+                icons::draw_palette_icon(
+                    &self.renderer,
+                    pick_r.left + 16.0,
+                    pick_r.top + 16.0,
+                    12.0,
+                    pick_fg,
+                );
+                self.renderer.draw_text(
+                    i18n.t("btn_pick_color"),
+                    rect(pick_r.left + 26.0, pick_r.top, pick_w - 30.0, 32.0),
+                    TextStyle::Caption,
+                    pick_fg,
+                    TextAlign::Center,
+                    true,
+                );
+                self.hits.push(HitItem {
+                    rect: pick_r,
+                    action: SettingAction::ToggleColorPicker,
+                    in_content: true,
+                });
+                y += 42.0;
+
+                // Inline zero-overhead Custom Direct2D HSV Color Picker
+                if self.color_picker_open {
+                    if (self.cached_sv_hue - self.picker_h).abs() > 0.4 {
+                        self.cached_sv_hue = self.picker_h;
+                        self.sv_bmp = build_sv_bitmap(&self.renderer, self.picker_h);
+                    }
+                    let panel_x = cx + 180.0;
+                    let panel_w = (cw - 180.0).max(200.0);
+                    let panel_r = rect(panel_x, y, panel_w, 146.0);
+                    self.renderer.fill_rounded_rect(panel_r, 10.0, surf);
+                    self.renderer.stroke_rounded_rect(panel_r, 10.0, 1.0, border);
+
+                    let sv_r = rect(panel_x + 10.0, y + 10.0, panel_w - 20.0, 102.0);
+                    if let Some(bmp) = &self.sv_bmp {
+                        self.renderer.draw_bitmap_rounded(bmp, sv_r, 7.0);
+                    }
+                    self.renderer.stroke_rounded_rect(sv_r, 7.0, 1.0, border);
+
+                    // SV cursor loupe
+                    let sx = sv_r.left + self.picker_s.clamp(0.0, 1.0) * (sv_r.right - sv_r.left);
+                    let sy = sv_r.top + (1.0 - self.picker_v.clamp(0.0, 1.0)) * (sv_r.bottom - sv_r.top);
+                    let (pr, pg, pb) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+                    self.renderer.fill_circle(sx, sy, 6.5, Color::from_rgb(pr, pg, pb));
+                    self.renderer.stroke_circle(sx, sy, 6.5, 2.0, Color::from_rgb(255, 255, 255));
+                    self.renderer.stroke_circle(sx, sy, 7.8, 1.0, Color::from_rgba(0, 0, 0, 0.55));
+
+                    self.hits.push(HitItem {
+                        rect: sv_r,
+                        action: SettingAction::ColorSvDrag { rect: sv_r },
+                        in_content: true,
+                    });
+
+                    // Hue rainbow bar
+                    let hue_r = rect(panel_x + 10.0, sv_r.bottom + 10.0, panel_w - 20.0, 14.0);
+                    if let Some(bmp) = &self.hue_bmp {
+                        self.renderer.draw_bitmap_rounded(bmp, hue_r, 7.0);
+                    }
+                    self.renderer.stroke_rounded_rect(hue_r, 7.0, 1.0, border);
+
+                    let hx = hue_r.left + (self.picker_h / 360.0).clamp(0.0, 1.0) * (hue_r.right - hue_r.left);
+                    let hy = hue_r.top + 7.0;
+                    let (hr, hg, hb) = hsv_to_rgb(self.picker_h, 1.0, 1.0);
+                    self.renderer.fill_circle(hx, hy, 7.5, Color::from_rgb(hr, hg, hb));
+                    self.renderer.stroke_circle(hx, hy, 7.5, 2.0, Color::from_rgb(255, 255, 255));
+
+                    self.hits.push(HitItem {
+                        rect: rect(hue_r.left - 4.0, hue_r.top - 4.0, (hue_r.right - hue_r.left) + 8.0, 22.0),
+                        action: SettingAction::ColorHueDrag { rect: hue_r },
+                        in_content: true,
+                    });
+
+                    y += 156.0;
+                } else {
+                    y += 8.0;
+                }
 
                 // Geometry & Dimensions Sliders
                 y = self.draw_section_header(cx, y, i18n.t("sec_geometry"), dim);
@@ -880,7 +1170,19 @@ impl SettingsWindowState {
                     cx, y, cw, i18n.t("lbl_system_in_pill"), None,
                     self.cfg.show_system_in_pill, SettingAction::ToggleSystemInPill, &palette,
                 );
-                y += 40.0;
+                y += 42.0;
+                self.draw_toggle_row(
+                    cx, y, cw, i18n.t("lbl_media_filter_social"),
+                    Some(i18n.t("lbl_media_filter_social_hint")),
+                    self.cfg.media_filter_social, SettingAction::ToggleMediaFilterSocial, &palette,
+                );
+                y += 48.0;
+                self.draw_toggle_row(
+                    cx, y, cw, i18n.t("lbl_media_ignore_browsers"),
+                    Some(i18n.t("lbl_media_ignore_browsers_hint")),
+                    self.cfg.media_ignore_browsers, SettingAction::ToggleMediaIgnoreBrowsers, &palette,
+                );
+                y += 48.0;
             }
 
             SettingsCategory::Modules => {
@@ -1007,31 +1309,114 @@ impl SettingsWindowState {
             SettingsCategory::Weather => {
                 y = self.draw_section_header(cx, y, i18n.t("sec_location"), dim);
 
-                // City text input + Apply button
+                // City Dropdown Selector (no manual typing required)
                 self.draw_label(cx, y, i18n.t("lbl_city"), dim);
-                let apply_w = 82.0;
-                let ir = rect(cx + 180.0, y, (cw - 180.0 - apply_w - 8.0).max(120.0), 32.0);
-                self.draw_text_box(
-                    ir,
-                    &self.cfg.weather_city.clone(),
-                    self.focus == TextFieldFocus::City,
-                    None,
-                    &palette,
+                let dd_x = cx + 180.0;
+                let dd_w = (cw - 180.0).max(180.0);
+                let dd_btn = rect(dd_x, y, dd_w, 34.0);
+                let dd_hov = is_hov_in_clip(self.hover_pos, dd_btn, clip_r);
+                self.renderer.fill_rounded_rect(
+                    dd_btn,
+                    8.0,
+                    if dd_hov || self.city_dropdown_open {
+                        palette.surface_hover
+                    } else {
+                        surf
+                    },
+                );
+                self.renderer.stroke_rounded_rect(
+                    dd_btn,
+                    8.0,
+                    if self.city_dropdown_open { 1.5 } else { 1.0 },
+                    if self.city_dropdown_open { accent } else { border },
+                );
+                self.renderer.draw_text(
+                    &self.cfg.weather_city,
+                    rect(dd_btn.left + 12.0, dd_btn.top, dd_w - 38.0, 34.0),
+                    TextStyle::BodyMedium,
+                    fg,
+                    TextAlign::Left,
+                    true,
+                );
+                self.renderer.draw_text(
+                    if self.city_dropdown_open { "▴" } else { "▾" },
+                    rect(dd_btn.right - 28.0, dd_btn.top, 22.0, 34.0),
+                    TextStyle::Body,
+                    dim,
+                    TextAlign::Center,
+                    true,
                 );
                 self.hits.push(HitItem {
-                    rect: ir,
-                    action: SettingAction::FocusField(TextFieldFocus::City),
+                    rect: dd_btn,
+                    action: SettingAction::ToggleCityDropdown,
                     in_content: true,
                 });
+                y += 42.0;
 
-                let ap_r = rect(ir.right + 8.0, y, apply_w, 32.0);
-                self.draw_button(ap_r, i18n.t("lbl_apply"), true, false, &palette);
-                self.hits.push(HitItem {
-                    rect: ap_r,
-                    action: SettingAction::ApplyWeatherCity,
-                    in_content: true,
-                });
-                y += 48.0;
+                if self.city_dropdown_open {
+                    let visible_rows = 7usize;
+                    let row_h = 30.0;
+                    let list_h = visible_rows as f32 * row_h + 10.0;
+                    let list_r = rect(dd_x, y, dd_w, list_h);
+                    self.city_dropdown_rect = list_r;
+                    self.renderer.fill_rounded_rect(list_r, 10.0, surf);
+                    self.renderer.stroke_rounded_rect(list_r, 10.0, 1.0, border);
+
+                    let max_off = CITY_PRESETS.len().saturating_sub(visible_rows);
+                    let start = self.city_dropdown_scroll.min(max_off);
+                    for (i, city) in CITY_PRESETS
+                        .iter()
+                        .skip(start)
+                        .take(visible_rows)
+                        .enumerate()
+                    {
+                        let ry = list_r.top + 5.0 + i as f32 * row_h;
+                        let item_r = rect(list_r.left + 6.0, ry, dd_w - 20.0, row_h - 2.0);
+                        let selected = self.cfg.weather_city.eq_ignore_ascii_case(city);
+                        let hov = is_hov_in_clip(self.hover_pos, item_r, clip_r);
+                        if selected {
+                            self.renderer.fill_rounded_rect(item_r, 6.0, accent);
+                        } else if hov {
+                            self.renderer
+                                .fill_rounded_rect(item_r, 6.0, palette.surface_hover);
+                        }
+                        self.renderer.draw_text(
+                            city,
+                            rect(item_r.left + 10.0, item_r.top, (item_r.right - item_r.left - 16.0).max(40.0), row_h - 2.0),
+                            if selected {
+                                TextStyle::BodyMedium
+                            } else {
+                                TextStyle::Body
+                            },
+                            if selected { palette.accent_text } else { fg },
+                            TextAlign::Left,
+                            true,
+                        );
+                        self.hits.push(HitItem {
+                            rect: item_r,
+                            action: SettingAction::SelectWeatherCity((*city).to_string()),
+                            in_content: true,
+                        });
+                    }
+
+                    // Thin dropdown scrollbar
+                    if max_off > 0 {
+                        let sb_track = list_h - 16.0;
+                        let sb_thumb_h = ((visible_rows as f32 / CITY_PRESETS.len() as f32) * sb_track).clamp(22.0, sb_track);
+                        let frac = start as f32 / max_off as f32;
+                        let sb_y = list_r.top + 8.0 + frac * (sb_track - sb_thumb_h);
+                        self.renderer.fill_rounded_rect(
+                            rect(list_r.right - 8.0, sb_y, 3.5, sb_thumb_h),
+                            1.75,
+                            dim.with_alpha(0.42),
+                        );
+                    }
+
+                    y += list_h + 12.0;
+                } else {
+                    self.city_dropdown_rect = rect(0.0, 0.0, 0.0, 0.0);
+                    y += 8.0;
+                }
 
                 let unit_opts = [("°C", TempUnit::Celsius), ("°F", TempUnit::Fahrenheit)];
                 self.draw_segmented_row(
@@ -1048,63 +1433,6 @@ impl SettingsWindowState {
             }
 
             SettingsCategory::Plugins => {
-                self.draw_toggle_row(
-                    cx,
-                    y,
-                    cw,
-                    i18n.t("lbl_peripherals_enabled"),
-                    Some(i18n.t("lbl_peripherals_hint")),
-                    self.cfg.peripherals_enabled,
-                    SettingAction::TogglePeripheralsEnabled,
-                    &palette,
-                );
-                y += 46.0;
-
-                if self.cfg.peripherals_enabled {
-                    let sub_card = rect(cx, y, cw, 114.0);
-                    self.renderer.fill_rounded_rect(sub_card, 10.0, surf);
-                    self.renderer.stroke_rounded_rect(sub_card, 10.0, 1.0, border);
-
-                    let sx = cx + 14.0;
-                    let sw = cw - 28.0;
-                    let mut sy = y + 6.0;
-                    self.draw_toggle_row(
-                        sx,
-                        sy,
-                        sw,
-                        i18n.t("lbl_peripheral_mouse"),
-                        None,
-                        self.cfg.peripherals_mouse,
-                        SettingAction::TogglePeripheralMouse,
-                        &palette,
-                    );
-                    sy += 34.0;
-                    self.draw_toggle_row(
-                        sx,
-                        sy,
-                        sw,
-                        i18n.t("lbl_peripheral_headset"),
-                        None,
-                        self.cfg.peripherals_headset,
-                        SettingAction::TogglePeripheralHeadset,
-                        &palette,
-                    );
-                    sy += 34.0;
-                    self.draw_toggle_row(
-                        sx,
-                        sy,
-                        sw,
-                        i18n.t("lbl_peripheral_keyboard"),
-                        None,
-                        self.cfg.peripherals_keyboard,
-                        SettingAction::TogglePeripheralKeyboard,
-                        &palette,
-                    );
-                    y += 126.0;
-                } else {
-                    y += 6.0;
-                }
-
                 let open_r = rect(cx, y, 134.0, 32.0);
                 let rel_r = rect(cx + 144.0, y, 108.0, 32.0);
                 self.draw_button(open_r, i18n.t("plugins_open_folder"), false, false, &palette);
@@ -1119,7 +1447,7 @@ impl SettingsWindowState {
                     action: SettingAction::ReloadPlugins,
                     in_content: true,
                 });
-                y += 48.0;
+                y += 46.0;
 
                 if self.plugins.is_empty() {
                     self.renderer.draw_text(
@@ -1133,9 +1461,14 @@ impl SettingsWindowState {
                     y += 36.0;
                 } else {
                     for p in self.plugins.clone() {
-                        let rr = rect(cx, y, cw, 56.0);
+                        let is_battery = p.id == "battery-devices";
+                        let show_devices = is_battery && p.enabled && self.cfg.peripherals_enabled;
+                        let card_h = if show_devices { 164.0 } else { 56.0 };
+
+                        let rr = rect(cx, y, cw, card_h);
                         self.renderer.fill_rounded_rect(rr, 10.0, surf);
                         self.renderer.stroke_rounded_rect(rr, 10.0, 1.0, border);
+
                         let title = if p.version.is_empty() {
                             p.name.clone()
                         } else {
@@ -1166,7 +1499,55 @@ impl SettingsWindowState {
                             action: SettingAction::TogglePlugin(p.id),
                             in_content: true,
                         });
-                        y += 64.0;
+
+                        if show_devices {
+                            let div_y = rr.top + 56.0;
+                            self.renderer.draw_line(
+                                rr.left + 14.0,
+                                div_y,
+                                rr.right - 14.0,
+                                div_y,
+                                1.0,
+                                border,
+                            );
+                            let sx = rr.left + 14.0;
+                            let sw = cw - 28.0;
+                            let mut sy = div_y + 6.0;
+                            self.draw_toggle_row(
+                                sx,
+                                sy,
+                                sw,
+                                i18n.t("lbl_peripheral_mouse"),
+                                None,
+                                self.cfg.peripherals_mouse,
+                                SettingAction::TogglePeripheralMouse,
+                                &palette,
+                            );
+                            sy += 34.0;
+                            self.draw_toggle_row(
+                                sx,
+                                sy,
+                                sw,
+                                i18n.t("lbl_peripheral_headset"),
+                                None,
+                                self.cfg.peripherals_headset,
+                                SettingAction::TogglePeripheralHeadset,
+                                &palette,
+                            );
+                            sy += 34.0;
+                            self.draw_toggle_row(
+                                sx,
+                                sy,
+                                sw,
+                                i18n.t("lbl_peripheral_keyboard"),
+                                None,
+                                self.cfg.peripherals_keyboard,
+                                SettingAction::TogglePeripheralKeyboard,
+                                &palette,
+                            );
+                        }
+
+                        y += card_h + 10.0;
                     }
                 }
             }
@@ -1577,7 +1958,7 @@ impl SettingsWindowState {
         let is_dragging = self
             .active_drag
             .as_ref()
-            .map(|d| d.kind == kind)
+            .map(|d| matches!(d, ActiveDrag::Slider { kind: k, .. } if *k == kind))
             .unwrap_or(false);
         let hit_r = rect(track_left - 8.0, y + 2.0, track_w + 16.0, 26.0);
         let hovered = is_dragging || is_hov_in_clip(self.hover_pos, hit_r, self.content_clip);
@@ -1749,6 +2130,7 @@ impl SettingsWindowState {
                 if self.category != cat {
                     self.category = cat;
                     self.scroll_y = 0.0;
+                    self.city_dropdown_open = false;
                 }
                 self.focus = TextFieldFocus::None;
             }
@@ -1792,6 +2174,46 @@ impl SettingsWindowState {
             SettingAction::SetAccent(hex) => {
                 self.accent_hex_buf = hex.clone().unwrap_or_default();
                 self.cfg.custom_colors.accent = hex;
+                if let Some(c) = self.cfg.custom_colors.accent.as_deref().and_then(Color::from_hex) {
+                    let (h, s, v) = rgb_to_hsv(c);
+                    self.picker_h = h;
+                    self.picker_s = s;
+                    self.picker_v = v;
+                }
+            }
+            SettingAction::ToggleColorPicker => {
+                self.color_picker_open = !self.color_picker_open;
+                if self.color_picker_open {
+                    let cur = self
+                        .cfg
+                        .custom_colors
+                        .accent
+                        .as_deref()
+                        .and_then(Color::from_hex)
+                        .unwrap_or_else(|| self.cfg.palette().accent);
+                    let (h, s, v) = rgb_to_hsv(cur);
+                    self.picker_h = h;
+                    self.picker_s = s;
+                    self.picker_v = v;
+                }
+                self.render();
+                return;
+            }
+            SettingAction::ColorSvDrag { rect: r } => {
+                self.focus = TextFieldFocus::None;
+                self.apply_color_sv(r, x, y);
+                self.active_drag = Some(ActiveDrag::ColorSv(r));
+                unsafe {
+                    let _ = SetCapture(self.hwnd);
+                }
+            }
+            SettingAction::ColorHueDrag { rect: r } => {
+                self.focus = TextFieldFocus::None;
+                self.apply_color_hue(r, x);
+                self.active_drag = Some(ActiveDrag::ColorHue(r));
+                unsafe {
+                    let _ = SetCapture(self.hwnd);
+                }
             }
             SettingAction::Slider {
                 kind,
@@ -1800,7 +2222,7 @@ impl SettingsWindowState {
             } => {
                 self.focus = TextFieldFocus::None;
                 self.apply_slider(kind, track_left, track_w, x);
-                self.active_drag = Some(ActiveDrag {
+                self.active_drag = Some(ActiveDrag::Slider {
                     kind,
                     track_left,
                     track_w,
@@ -1827,6 +2249,12 @@ impl SettingsWindowState {
             SettingAction::ToggleSystemInPill => {
                 self.cfg.show_system_in_pill = !self.cfg.show_system_in_pill;
             }
+            SettingAction::ToggleMediaFilterSocial => {
+                self.cfg.media_filter_social = !self.cfg.media_filter_social;
+            }
+            SettingAction::ToggleMediaIgnoreBrowsers => {
+                self.cfg.media_ignore_browsers = !self.cfg.media_ignore_browsers;
+            }
             SettingAction::ToggleSmartDefaultTab => {
                 self.cfg.smart_default_tab = !self.cfg.smart_default_tab;
             }
@@ -1836,8 +2264,22 @@ impl SettingsWindowState {
             SettingAction::ToggleModule(tab) => self.cfg.toggle_tab(tab),
             SettingAction::MoveModule(tab, d) => self.cfg.move_tab(tab, d),
             SettingAction::ResetTabOrder => self.cfg.reset_tab_order(),
-            SettingAction::ApplyWeatherCity => {
-                self.focus = TextFieldFocus::None;
+            SettingAction::ToggleCityDropdown => {
+                self.city_dropdown_open = !self.city_dropdown_open;
+                if self.city_dropdown_open {
+                    if let Some(pos) = CITY_PRESETS
+                        .iter()
+                        .position(|c| c.eq_ignore_ascii_case(&self.cfg.weather_city))
+                    {
+                        self.city_dropdown_scroll = pos.saturating_sub(2);
+                    }
+                }
+                self.render();
+                return;
+            }
+            SettingAction::SelectWeatherCity(city) => {
+                self.cfg.weather_city = city;
+                self.city_dropdown_open = false;
                 weather_changed = true;
             }
             SettingAction::SetTempUnit(u) => self.cfg.temp_unit = u,
@@ -1904,12 +2346,44 @@ impl SettingsWindowState {
         self.render();
     }
 
+    fn apply_color_sv(&mut self, r: D2D_RECT_F, mx: f32, my: f32) {
+        self.picker_s = ((mx - r.left) / (r.right - r.left).max(1.0)).clamp(0.0, 1.0);
+        self.picker_v = (1.0 - (my - r.top) / (r.bottom - r.top).max(1.0)).clamp(0.0, 1.0);
+        self.commit_picker_color();
+    }
+
+    fn apply_color_hue(&mut self, r: D2D_RECT_F, mx: f32) {
+        self.picker_h = (((mx - r.left) / (r.right - r.left).max(1.0)).clamp(0.0, 1.0)) * 359.5;
+        self.commit_picker_color();
+    }
+
+    fn commit_picker_color(&mut self) {
+        let (r, g, b) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+        let hex = format!("#{:02X}{:02X}{:02X}", r, g, b);
+        self.accent_hex_buf = hex.clone();
+        self.cfg.custom_colors.accent = Some(hex);
+    }
+
     fn handle_mouse_move(&mut self, x: f32, y: f32) {
         self.hover_pos = Some((x, y));
-        if let Some(drag) = self.active_drag.as_ref() {
-            let (kind, left, width) = (drag.kind, drag.track_left, drag.track_w);
-            self.apply_slider(kind, left, width, x);
-            self.emit(false, false, false);
+        match self.active_drag {
+            Some(ActiveDrag::Slider {
+                kind,
+                track_left,
+                track_w,
+            }) => {
+                self.apply_slider(kind, track_left, track_w, x);
+                self.emit(false, false, false);
+            }
+            Some(ActiveDrag::ColorSv(r)) => {
+                self.apply_color_sv(r, x, y);
+                self.emit(false, false, false);
+            }
+            Some(ActiveDrag::ColorHue(r)) => {
+                self.apply_color_hue(r, x);
+                self.emit(false, false, false);
+            }
+            None => {}
         }
         self.render();
     }
@@ -1926,6 +2400,17 @@ impl SettingsWindowState {
     }
 
     fn handle_wheel(&mut self, delta: i32) {
+        if self.category == SettingsCategory::Weather
+            && self.city_dropdown_open
+            && is_hov(self.hover_pos, self.city_dropdown_rect)
+        {
+            let max_off = CITY_PRESETS.len().saturating_sub(7) as isize;
+            let step = if delta > 0 { -2isize } else { 2isize };
+            self.city_dropdown_scroll =
+                (self.city_dropdown_scroll as isize + step).clamp(0, max_off) as usize;
+            self.render();
+            return;
+        }
         let step = -(delta as f32 / 120.0) * 44.0;
         self.scroll_y += step;
         self.clamp_scroll();
@@ -1938,7 +2423,6 @@ impl SettingsWindowState {
         }
 
         if ch == '\r' || ch == '\n' {
-            let weather_changed = self.focus == TextFieldFocus::City;
             if self.focus == TextFieldFocus::AccentHex {
                 if self.accent_hex_buf.trim().is_empty() {
                     self.cfg.custom_colors.accent = None;
@@ -1954,7 +2438,7 @@ impl SettingsWindowState {
             }
             self.focus = TextFieldFocus::None;
             let _ = self.cfg.save();
-            self.emit(false, weather_changed, false);
+            self.emit(false, false, false);
             self.render();
             return;
         }
@@ -1969,7 +2453,6 @@ impl SettingsWindowState {
             TextFieldFocus::UserName => &mut self.cfg.user_name,
             TextFieldFocus::CustomGreeting => &mut self.cfg.custom_greeting,
             TextFieldFocus::AccentHex => &mut self.accent_hex_buf,
-            TextFieldFocus::City => &mut self.cfg.weather_city,
             TextFieldFocus::None => return,
         };
 
@@ -2107,12 +2590,26 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            let weather_changed = state.focus == TextFieldFocus::City;
-            state.emit(false, weather_changed, true);
+            state.emit(false, false, true);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(ptr));
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hsv_rgb_roundtrip() {
+        let orig = Color::from_rgb(56, 169, 232);
+        let (h, s, v) = rgb_to_hsv(orig);
+        let (r, g, b) = hsv_to_rgb(h, s, v);
+        assert!((r as i32 - 56).abs() <= 2);
+        assert!((g as i32 - 169).abs() <= 2);
+        assert!((b as i32 - 232).abs() <= 2);
     }
 }

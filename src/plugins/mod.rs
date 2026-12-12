@@ -1,5 +1,6 @@
 pub mod ui;
 
+use crate::providers::fixtures::{FixturesHandle, MatchFixture};
 use crate::providers::peripherals::{DeviceBatteryState, PeripheralsHandle};
 use rhai::{Array, Dynamic, Engine, Map, Scope, AST};
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,19 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use ui::{parse_render_tree, PluginRenderTree};
+
+const BUILTIN_PLUGINS: [(&str, &str, &str); 2] = [
+    (
+        "battery-devices",
+        include_str!("../../plugins/battery-devices/manifest.json"),
+        include_str!("../../plugins/battery-devices/main.rhai"),
+    ),
+    (
+        "match-fixtures",
+        include_str!("../../plugins/match-fixtures/manifest.json"),
+        include_str!("../../plugins/match-fixtures/main.rhai"),
+    ),
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginManifest {
@@ -38,6 +52,27 @@ pub struct PluginManager {
     pub plugins: Vec<LoadedPlugin>,
     pub active_index: usize,
     pub peripherals: PeripheralsHandle,
+    pub fixtures: FixturesHandle,
+}
+
+fn fixture_to_map(m: &MatchFixture) -> Dynamic {
+    let mut map = Map::new();
+    map.insert("league_id".into(), Dynamic::from(m.league_id.clone()));
+    map.insert("league".into(), Dynamic::from(m.league_label.clone()));
+    map.insert("home_name".into(), Dynamic::from(m.home_name.clone()));
+    map.insert("home_abbr".into(), Dynamic::from(m.home_abbr.clone()));
+    map.insert("home_color".into(), Dynamic::from(m.home_color.clone()));
+    map.insert("home_logo".into(), Dynamic::from(m.home_logo.clone()));
+    map.insert("home_score".into(), Dynamic::from(m.home_score.clone()));
+    map.insert("away_name".into(), Dynamic::from(m.away_name.clone()));
+    map.insert("away_abbr".into(), Dynamic::from(m.away_abbr.clone()));
+    map.insert("away_color".into(), Dynamic::from(m.away_color.clone()));
+    map.insert("away_logo".into(), Dynamic::from(m.away_logo.clone()));
+    map.insert("away_score".into(), Dynamic::from(m.away_score.clone()));
+    map.insert("time_label".into(), Dynamic::from(m.time_label.clone()));
+    map.insert("state".into(), Dynamic::from(m.state.clone()));
+    map.insert("status_detail".into(), Dynamic::from(m.status_detail.clone()));
+    Dynamic::from(map)
 }
 
 fn device_to_map(d: &DeviceBatteryState) -> Dynamic {
@@ -57,7 +92,7 @@ fn device_to_map(d: &DeviceBatteryState) -> Dynamic {
 }
 
 impl PluginManager {
-    pub fn new(peripherals: PeripheralsHandle) -> Self {
+    pub fn new(peripherals: PeripheralsHandle, fixtures: FixturesHandle) -> Self {
         let mut engine = Engine::new();
         engine.set_max_operations(50_000);
         engine.set_max_call_levels(16);
@@ -94,11 +129,31 @@ impl PluginManager {
             p_ref.request_refresh();
         });
 
+        let f_read = fixtures.clone();
+        engine.register_fn("fixtures_status", move || -> Map {
+            let snap = f_read.snapshot();
+            let mut out = Map::new();
+            out.insert("loading".into(), Dynamic::from(snap.loading));
+            out.insert(
+                "error".into(),
+                Dynamic::from(snap.error.unwrap_or_default()),
+            );
+            let items: Array = snap.matches.iter().map(fixture_to_map).collect();
+            out.insert("matches".into(), Dynamic::from(items));
+            out
+        });
+
+        let f_ref = fixtures.clone();
+        engine.register_fn("fixtures_refresh", move || {
+            f_ref.request_refresh();
+        });
+
         Self {
             engine,
             plugins: Vec::new(),
             active_index: 0,
             peripherals,
+            fixtures,
         }
     }
 
@@ -125,7 +180,30 @@ impl PluginManager {
         }
     }
 
+    pub fn ensure_builtin_plugins() {
+        let base = crate::config::AppConfig::config_dir().join("plugins");
+        if std::fs::create_dir_all(&base).is_err() {
+            return;
+        }
+        for (id, manifest, script) in BUILTIN_PLUGINS {
+            let dir = base.join(id);
+            let manifest_path = dir.join("manifest.json");
+            let script_path = dir.join("main.rhai");
+            if !manifest_path.exists() || !script_path.exists() {
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    if !manifest_path.exists() {
+                        let _ = std::fs::write(&manifest_path, manifest);
+                    }
+                    if !script_path.exists() {
+                        let _ = std::fs::write(&script_path, script);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn reload(&mut self, disabled_ids: &[String]) {
+        Self::ensure_builtin_plugins();
         self.plugins.clear();
         let mut seen_ids = HashSet::new();
 
@@ -315,7 +393,33 @@ mod tests {
 
     #[test]
     fn rhai_plugin_sandbox_and_render() {
-        let mut mgr = PluginManager::new(PeripheralsHandle::start(true, true, true, true));
+        use crate::providers::fixtures::FixturesSnapshot;
+        let sample_snap = FixturesSnapshot {
+            loading: false,
+            error: None,
+            matches: vec![MatchFixture {
+                league_id: "sl".into(),
+                league_label: "SÜPER LİG".into(),
+                home_name: "Galatasaray".into(),
+                home_abbr: "GS".into(),
+                home_color: "#a90432".into(),
+                home_logo: String::new(),
+                home_score: "0".into(),
+                away_name: "Fenerbahçe".into(),
+                away_abbr: "FB".into(),
+                away_color: "#002d72".into(),
+                away_logo: String::new(),
+                away_score: "0".into(),
+                time_label: "Bugün 20:00".into(),
+                state: "pre".into(),
+                status_detail: String::new(),
+                kickoff_ts: 1,
+            }],
+        };
+        let mut mgr = PluginManager::new(
+            PeripheralsHandle::start(true, true, true, true),
+            FixturesHandle::from_snapshot(sample_snap),
+        );
         mgr.reload(&[]);
         for p in &mgr.plugins {
             println!(
@@ -341,5 +445,26 @@ mod tests {
             .expect("battery-devices should load");
         assert!(bat.enabled);
         assert!(!bat.tree.nodes.is_empty());
+
+        let fx = mgr
+            .plugins
+            .iter()
+            .find(|p| p.manifest.id == "match-fixtures")
+            .expect("match-fixtures should load");
+        assert!(fx.enabled);
+        assert!(!fx.tree.nodes.is_empty());
+        assert!(matches!(
+            fx.tree.nodes[0],
+            ui::PluginNode::MatchCards { .. }
+        ));
+
+        for (id, manifest_raw, script_raw) in BUILTIN_PLUGINS {
+            let m: PluginManifest =
+                serde_json::from_str(manifest_raw).expect("builtin manifest must be valid JSON");
+            assert_eq!(m.id, id);
+            mgr.engine
+                .compile(script_raw)
+                .expect("builtin Rhai script must compile");
+        }
     }
 }

@@ -164,6 +164,8 @@ pub struct AppConfig {
     pub show_system_in_pill: bool,
     pub smart_default_tab: bool,
     pub notif_peek_duration_secs: u32,
+    pub media_filter_social: bool,
+    pub media_ignore_browsers: bool,
 
     // Modules & Menus
     pub enabled_tabs: Vec<IslandTab>,
@@ -187,10 +189,25 @@ pub struct AppConfig {
     pub config_version: u32,
 }
 
+fn default_system_user_name() -> String {
+    let raw = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "User".to_string();
+    }
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => "User".to_string(),
+    }
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            user_name: "Efe".to_string(),
+            user_name: default_system_user_name(),
             custom_greeting: String::new(),
             greeting_mode: GreetingMode::Simple,
             language: "tr".to_string(),
@@ -226,6 +243,8 @@ impl Default for AppConfig {
             show_system_in_pill: false,
             smart_default_tab: true,
             notif_peek_duration_secs: 4,
+            media_filter_social: true,
+            media_ignore_browsers: false,
 
             enabled_tabs: IslandTab::ALL.to_vec(),
 
@@ -395,7 +414,7 @@ mod tests {
         let cfg = AppConfig::default();
         let serialized = toml::to_string_pretty(&cfg).unwrap();
         let parsed: AppConfig = toml::from_str(&serialized).unwrap();
-        assert_eq!(parsed.user_name, "Efe");
+        assert!(!parsed.user_name.is_empty());
         assert_eq!(parsed.language, "tr");
         assert_eq!(parsed.enabled_tabs.len(), IslandTab::ALL.len());
         assert!(parsed.smart_default_tab);

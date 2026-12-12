@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 pub enum UiAction {
     SelectTab(IslandTab),
     OpenSettings,
+    HideIsland,
     MediaPlayPause,
     MediaNext,
     MediaPrev,
@@ -79,6 +80,7 @@ pub struct ViewContext<'a> {
     pub lyrics: &'a crate::providers::lyrics::LyricsSnapshot,
     pub lyrics_mode: bool,
     pub device_icons: &'a DeviceIconSet,
+    pub team_logos: &'a std::collections::HashMap<String, ID2D1Bitmap1>,
     pub system: &'a SystemSnapshot,
     pub weather: &'a WeatherSnapshot,
     pub notifications: &'a NotificationsSnapshot,
@@ -119,8 +121,50 @@ pub fn render_island(r: &D2DRenderer, ctx: &ViewContext<'_>) -> (D2D_RECT_F, Vec
     );
 
     // Main Island Surface
+    let is_liquid_glass = ctx.cfg.theme_preset == crate::config::theme::ThemePreset::LiquidGlass;
+    let is_dark = ctx.cfg.color_mode == crate::config::theme::ColorMode::Dark;
     let bg = ctx.palette.background.with_alpha(ctx.palette.background.a * vis);
     r.fill_rounded_rect(bounds, radius, bg);
+
+    if is_liquid_glass {
+        // iOS Liquid Glass layered specular sheen + luminous inner refractive rim
+        let sheen_h = (h * 0.44).clamp(14.0, 96.0);
+        let sheen_col = if is_dark {
+            crate::config::theme::Color::from_rgba(255, 255, 255, 0.085 * vis)
+        } else {
+            crate::config::theme::Color::from_rgba(255, 255, 255, 0.34 * vis)
+        };
+        let _glass_clip = r.push_rounded_clip(bounds, radius);
+        r.fill_rounded_rect(rect(x, y, w, sheen_h), radius, sheen_col);
+        // Subtle top-edge luminous specular highlight band
+        r.fill_rounded_rect(
+            rect(x + radius * 0.45, y + 1.0, (w - radius * 0.9).max(10.0), 1.6),
+            0.8,
+            crate::config::theme::Color::from_rgba(
+                255,
+                255,
+                255,
+                if is_dark { 0.36 * vis } else { 0.85 * vis },
+            ),
+        );
+        if _glass_clip.is_some() {
+            r.pop_clip();
+        }
+        // Inner refractive rim (1px inset)
+        let inner_r = rect(x + 1.2, y + 1.2, (w - 2.4).max(4.0), (h - 2.4).max(4.0));
+        r.stroke_rounded_rect(
+            inner_r,
+            (radius - 1.2).max(2.0),
+            1.0,
+            crate::config::theme::Color::from_rgba(
+                255,
+                255,
+                255,
+                if is_dark { 0.16 * vis } else { 0.62 * vis },
+            ),
+        );
+    }
+
     if ctx.cfg.border_width > 0.05 {
         r.stroke_rounded_rect(
             bounds,
@@ -353,7 +397,7 @@ fn render_expanded_panel(
     let nav_h = 34.0;
     let nav_y = y + 10.0;
 
-    // Top Navigation Bar
+    // Top Navigation Bar: Settings gear + Hide button on right
     let settings_size = 28.0;
     let settings_rect = rect(b.right - pad - settings_size, nav_y + 3.0, settings_size, settings_size);
     let settings_hovered = is_hovered(ctx.hover_pos, settings_rect);
@@ -376,9 +420,30 @@ fn render_expanded_panel(
         action: UiAction::OpenSettings,
     });
 
+    let hide_rect = rect(settings_rect.left - settings_size - 4.0, nav_y + 3.0, settings_size, settings_size);
+    let hide_hovered = is_hovered(ctx.hover_pos, hide_rect);
+    if hide_hovered {
+        r.fill_rounded_rect(hide_rect, 8.0, ctx.palette.surface_hover.with_alpha(alpha));
+    }
+    icons::draw_eye_off(
+        r,
+        hide_rect.left + settings_size * 0.5,
+        hide_rect.top + settings_size * 0.5,
+        13.5,
+        if hide_hovered {
+            ctx.palette.text_primary.with_alpha(alpha)
+        } else {
+            ctx.palette.text_secondary.with_alpha(alpha)
+        },
+    );
+    hits.push(HitBox {
+        rect: hide_rect,
+        action: UiAction::HideIsland,
+    });
+
     // Customizable Tab Chips
     let tabs = &ctx.cfg.enabled_tabs;
-    let avail_w = (w - pad * 2.0 - settings_size - 10.0).max(100.0);
+    let avail_w = (hide_rect.left - (x + pad) - 8.0).max(100.0);
     let tab_count = tabs.len().max(1) as f32;
     let tab_gap = 4.0;
     let tab_w = ((avail_w - tab_gap * (tab_count - 1.0)) / tab_count).clamp(48.0, 92.0);
@@ -465,7 +530,7 @@ fn render_tab_overview(
 ) {
     let fg = ctx.palette.text_primary.with_alpha(alpha);
     let dim = ctx.palette.text_secondary.with_alpha(alpha);
-    let surf = ctx.palette.surface.with_alpha(alpha);
+    let surf = ctx.palette.surface.with_alpha(ctx.palette.surface.a * alpha);
     let accent = ctx.palette.accent.with_alpha(alpha);
     let w = c.right - c.left;
     let now = Local::now();
@@ -695,7 +760,7 @@ fn render_tab_media(
 ) {
     let fg = ctx.palette.text_primary.with_alpha(alpha);
     let dim = ctx.palette.text_secondary.with_alpha(alpha);
-    let surf = ctx.palette.surface.with_alpha(alpha);
+    let surf = ctx.palette.surface.with_alpha(ctx.palette.surface.a * alpha);
     let w = c.right - c.left;
     let h = c.bottom - c.top;
 
@@ -759,7 +824,7 @@ fn render_media_normal_view(
 ) {
     let fg = ctx.palette.text_primary.with_alpha(alpha);
     let dim = ctx.palette.text_secondary.with_alpha(alpha);
-    let surf = ctx.palette.surface.with_alpha(alpha);
+    let surf = ctx.palette.surface.with_alpha(ctx.palette.surface.a * alpha);
     let w = c.right - c.left;
     let h = c.bottom - c.top;
 
@@ -1472,7 +1537,7 @@ fn render_tab_calendar(
 fn render_tab_system(r: &D2DRenderer, ctx: &ViewContext<'_>, c: D2D_RECT_F, alpha: f32) {
     let fg = ctx.palette.text_primary.with_alpha(alpha);
     let dim = ctx.palette.text_secondary.with_alpha(alpha);
-    let surf = ctx.palette.surface.with_alpha(alpha);
+    let surf = ctx.palette.surface.with_alpha(ctx.palette.surface.a * alpha);
     let gap = 10.0;
     let cw = (c.right - c.left - gap) * 0.5;
     let ch = (c.bottom - c.top - gap) * 0.5;
@@ -1608,7 +1673,7 @@ fn render_tab_system(r: &D2DRenderer, ctx: &ViewContext<'_>, c: D2D_RECT_F, alph
 fn render_tab_weather(r: &D2DRenderer, ctx: &ViewContext<'_>, c: D2D_RECT_F, alpha: f32) {
     let fg = ctx.palette.text_primary.with_alpha(alpha);
     let dim = ctx.palette.text_secondary.with_alpha(alpha);
-    let surf = ctx.palette.surface.with_alpha(alpha);
+    let surf = ctx.palette.surface.with_alpha(ctx.palette.surface.a * alpha);
     let accent = ctx.palette.accent.with_alpha(alpha);
     let w = c.right - c.left;
 
@@ -1797,7 +1862,7 @@ fn render_tab_notifications(
 ) {
     let fg = ctx.palette.text_primary.with_alpha(alpha);
     let dim = ctx.palette.text_secondary.with_alpha(alpha);
-    let surf = ctx.palette.surface.with_alpha(alpha);
+    let surf = ctx.palette.surface.with_alpha(ctx.palette.surface.a * alpha);
     let accent = ctx.palette.accent.with_alpha(alpha);
     let w = c.right - c.left;
 
@@ -1955,7 +2020,7 @@ fn render_tab_screenshot(
 ) {
     let fg = ctx.palette.text_primary.with_alpha(alpha);
     let dim = ctx.palette.text_secondary.with_alpha(alpha);
-    let surf = ctx.palette.surface.with_alpha(alpha);
+    let surf = ctx.palette.surface.with_alpha(ctx.palette.surface.a * alpha);
     let accent = ctx.palette.accent.with_alpha(alpha);
     let border = ctx.palette.border.with_alpha(ctx.palette.border.a * alpha);
     let w = c.right - c.left;
@@ -2201,7 +2266,7 @@ fn render_tab_plugins(
 ) {
     let fg = ctx.palette.text_primary.with_alpha(alpha);
     let dim = ctx.palette.text_secondary.with_alpha(alpha);
-    let surf = ctx.palette.surface.with_alpha(alpha);
+    let surf = ctx.palette.surface.with_alpha(ctx.palette.surface.a * alpha);
     let accent = ctx.palette.accent.with_alpha(alpha);
     let w = c.right - c.left;
 
@@ -2381,6 +2446,321 @@ fn render_tab_plugins(
             return;
         }
 
+        if let Some(PluginNode::MatchCards {
+            filters,
+            items,
+            page_label,
+            can_prev,
+            can_next,
+            empty_text,
+        }) = plugin
+            .tree
+            .nodes
+            .iter()
+            .find(|n| matches!(n, PluginNode::MatchCards { .. }))
+        {
+            // Top bar: league filter chips (left) + pagination counter & prev/next (right)
+            let bar_h = 22.0;
+            let nav_btn_w = 22.0;
+            let next_r = rect(area.right - nav_btn_w, area.top, nav_btn_w, bar_h);
+            let prev_r = rect(next_r.left - 4.0 - nav_btn_w, area.top, nav_btn_w, bar_h);
+
+            // Prev / Next arrow buttons
+            let draw_nav = |btn_r: D2D_RECT_F, enabled: bool, glyph: &str, action_id: &str, hits: &mut Vec<HitBox>| {
+                let hovered = enabled && is_hovered(ctx.hover_pos, btn_r);
+                let bg = if hovered {
+                    ctx.palette.surface_hover.with_alpha(ctx.palette.surface_hover.a * alpha)
+                } else {
+                    surf
+                };
+                r.fill_rounded_rect(btn_r, 7.0, bg);
+                r.stroke_rounded_rect(
+                    btn_r,
+                    7.0,
+                    1.0,
+                    ctx.palette.border.with_alpha(ctx.palette.border.a * alpha),
+                );
+                r.draw_text(
+                    glyph,
+                    btn_r,
+                    TextStyle::BodyMedium,
+                    if enabled { fg } else { dim.with_alpha(alpha * 0.35) },
+                    TextAlign::Center,
+                    true,
+                );
+                if enabled {
+                    hits.push(HitBox {
+                        rect: btn_r,
+                        action: UiAction::PluginAction {
+                            plugin_id: plugin.manifest.id.clone(),
+                            action_id: action_id.to_string(),
+                        },
+                    });
+                }
+            };
+            draw_nav(prev_r, *can_prev, "▲", "prev", hits);
+            draw_nav(next_r, *can_next, "▼", "next", hits);
+
+            if !page_label.is_empty() {
+                let lbl_r = rect(prev_r.left - 62.0, area.top, 56.0, bar_h);
+                r.draw_text(
+                    page_label,
+                    lbl_r,
+                    TextStyle::Micro,
+                    dim,
+                    TextAlign::Right,
+                    true,
+                );
+            }
+
+            // League filter chips
+            let mut fx = area.left;
+            let max_fx = prev_r.left - 66.0;
+            for chip in filters {
+                let cw = (chip.label.chars().count() as f32 * 6.5 + 18.0).clamp(44.0, 88.0);
+                if fx + cw > max_fx {
+                    break;
+                }
+                let fr = rect(fx, area.top, cw, bar_h);
+                let hovered = is_hovered(ctx.hover_pos, fr);
+                if chip.active {
+                    r.fill_rounded_rect(fr, 11.0, accent);
+                    let lum = 0.299 * accent.r + 0.587 * accent.g + 0.114 * accent.b;
+                    let on_accent = if lum > 0.58 {
+                        crate::config::theme::Color::from_rgb(16, 18, 22).with_alpha(alpha)
+                    } else {
+                        crate::config::theme::Color::from_rgb(255, 255, 255).with_alpha(alpha)
+                    };
+                    r.draw_text(&chip.label, fr, TextStyle::Micro, on_accent, TextAlign::Center, true);
+                } else {
+                    r.fill_rounded_rect(
+                        fr,
+                        11.0,
+                        if hovered {
+                            ctx.palette.surface_hover.with_alpha(ctx.palette.surface_hover.a * alpha)
+                        } else {
+                            surf
+                        },
+                    );
+                    r.stroke_rounded_rect(
+                        fr,
+                        11.0,
+                        1.0,
+                        ctx.palette.border.with_alpha(ctx.palette.border.a * alpha),
+                    );
+                    r.draw_text(
+                        &chip.label,
+                        fr,
+                        TextStyle::Micro,
+                        if hovered { fg } else { dim },
+                        TextAlign::Center,
+                        true,
+                    );
+                }
+                hits.push(HitBox {
+                    rect: fr,
+                    action: UiAction::PluginAction {
+                        plugin_id: plugin.manifest.id.clone(),
+                        action_id: chip.id.clone(),
+                    },
+                });
+                fx += cw + 5.0;
+            }
+
+            // Cards area below filter bar
+            let cards_top = area.top + bar_h + 8.0;
+            let cards_h = (area.bottom - cards_top).max(96.0);
+
+            if items.is_empty() {
+                let empty_r = rect(area.left, cards_top, w, cards_h);
+                r.fill_rounded_rect(empty_r, 14.0, surf);
+                r.stroke_rounded_rect(
+                    empty_r,
+                    14.0,
+                    1.0,
+                    ctx.palette.border.with_alpha(ctx.palette.border.a * alpha),
+                );
+                let msg = if empty_text.is_empty() {
+                    "Önümüzdeki 7 günde maç bulunamadı."
+                } else {
+                    empty_text.as_str()
+                };
+                r.draw_text(msg, empty_r, TextStyle::Body, dim, TextAlign::Center, true);
+                return;
+            }
+
+            let gap = 6.0;
+            let row_count = 3usize;
+            let card_h = ((cards_h - gap * (row_count as f32 - 1.0)) / row_count as f32).max(34.0);
+
+            for (i, mc) in items.iter().take(row_count).enumerate() {
+                let cy = cards_top + i as f32 * (card_h + gap);
+                let cr = rect(area.left, cy, w, card_h);
+                let hovered = is_hovered(ctx.hover_pos, cr);
+                let is_live = mc.state == "in";
+                let is_post = mc.state == "post";
+
+                r.fill_rounded_rect(
+                    cr,
+                    11.0,
+                    if hovered {
+                        ctx.palette.surface_hover.with_alpha(ctx.palette.surface_hover.a * alpha)
+                    } else {
+                        surf
+                    },
+                );
+                r.stroke_rounded_rect(
+                    cr,
+                    11.0,
+                    1.0,
+                    if is_live {
+                        ctx.palette.danger.with_alpha(alpha * 0.45)
+                    } else {
+                        ctx.palette.border.with_alpha(ctx.palette.border.a * alpha)
+                    },
+                );
+
+                // Left: League label
+                r.draw_text(
+                    &mc.league,
+                    rect(cr.left + 11.0, cr.top, 60.0, card_h),
+                    TextStyle::Micro,
+                    dim,
+                    TextAlign::Left,
+                    true,
+                );
+
+                // Split time_label into date part & HH:MM part
+                let (date_part, hhmm_part) = if let Some((d, t)) = mc.time_label.split_once(" · ") {
+                    (d.trim(), t.trim())
+                } else if let Some((d, t)) = mc.time_label.rsplit_once(' ') {
+                    (d.trim(), t.trim())
+                } else {
+                    ("", mc.time_label.as_str())
+                };
+
+                // Center pill: score (if live/post) or kickoff HH:MM (if pre)
+                let mid_x = cr.left + w * 0.51;
+                let pill_w = 52.0;
+                let pill_h = 22.0;
+                let pill_r = rect(
+                    mid_x - pill_w * 0.5,
+                    cr.top + (card_h - pill_h) * 0.5,
+                    pill_w,
+                    pill_h,
+                );
+
+                let center_text = if is_live || is_post {
+                    format!("{} - {}", mc.home_score, mc.away_score)
+                } else {
+                    hhmm_part.to_string()
+                };
+                let pill_bg = if is_live {
+                    ctx.palette.danger.with_alpha(0.16 * alpha)
+                } else {
+                    ctx.palette.surface_hover.with_alpha(ctx.palette.surface_hover.a * alpha * 0.9)
+                };
+                let center_fg = if is_live {
+                    ctx.palette.danger.with_alpha(alpha)
+                } else if !is_post && date_part == "Bugün" {
+                    accent
+                } else {
+                    fg
+                };
+                r.fill_rounded_rect(pill_r, 7.0, pill_bg);
+                r.draw_text(
+                    &center_text,
+                    pill_r,
+                    TextStyle::Caption,
+                    center_fg,
+                    TextAlign::Center,
+                    true,
+                );
+
+                // Helper to draw real club logo PNG (falls back to colored abbr badge while loading)
+                let badge_sz = 24.0;
+                let badge_y = cr.top + (card_h - badge_sz) * 0.5;
+                let draw_crest = |bx: f32, logo_url: &str, abbr: &str, hex: &str| {
+                    let br = rect(bx, badge_y, badge_sz, badge_sz);
+                    if !logo_url.is_empty() {
+                        if let Some(bmp) = ctx.team_logos.get(logo_url) {
+                            r.draw_bitmap_contain(bmp, br, alpha);
+                            return;
+                        }
+                    }
+                    let col = crate::config::theme::Color::from_hex(hex)
+                        .unwrap_or(ctx.palette.accent)
+                        .with_alpha(alpha);
+                    r.fill_rounded_rect(br, 6.0, col);
+                    r.stroke_rounded_rect(
+                        br,
+                        6.0,
+                        1.0,
+                        crate::config::theme::Color::from_rgb(255, 255, 255)
+                            .with_alpha(0.16 * alpha),
+                    );
+                    let lum = 0.299 * col.r + 0.587 * col.g + 0.114 * col.b;
+                    let ink = if lum > 0.60 {
+                        crate::config::theme::Color::from_rgb(16, 18, 22).with_alpha(alpha)
+                    } else {
+                        crate::config::theme::Color::from_rgb(255, 255, 255).with_alpha(alpha)
+                    };
+                    let short: String = abbr.chars().take(3).collect();
+                    r.draw_text(&short, br, TextStyle::Micro, ink, TextAlign::Center, true);
+                };
+
+                let home_badge_x = pill_r.left - 8.0 - badge_sz;
+                let away_badge_x = pill_r.right + 8.0;
+                draw_crest(home_badge_x, &mc.home_logo, &mc.home_abbr, &mc.home_color);
+                draw_crest(away_badge_x, &mc.away_logo, &mc.away_abbr, &mc.away_color);
+
+                // Home team name (right-aligned to home crest)
+                let home_left = cr.left + 72.0;
+                let home_w = (home_badge_x - 7.0 - home_left).max(40.0);
+                r.draw_text(
+                    &mc.home_name,
+                    rect(home_left, cr.top, home_w, card_h),
+                    TextStyle::BodyMedium,
+                    fg,
+                    TextAlign::Right,
+                    true,
+                );
+
+                // Away team name (left-aligned from away crest)
+                let away_left = away_badge_x + badge_sz + 7.0;
+                let right_meta_w = 64.0;
+                let away_w = (cr.right - 10.0 - right_meta_w - away_left).max(40.0);
+                r.draw_text(
+                    &mc.away_name,
+                    rect(away_left, cr.top, away_w, card_h),
+                    TextStyle::BodyMedium,
+                    fg,
+                    TextAlign::Left,
+                    true,
+                );
+
+                // Far right: Date or Live/FT indicator
+                let meta_r = rect(cr.right - 10.0 - right_meta_w, cr.top, right_meta_w, card_h);
+                if is_live {
+                    let live_col = ctx.palette.danger.with_alpha(alpha);
+                    let live_txt = if mc.status_detail.is_empty() {
+                        "CANLI".to_string()
+                    } else {
+                        mc.status_detail.clone()
+                    };
+                    let txt_w = (live_txt.chars().count() as f32 * 6.0 + 4.0).min(right_meta_w - 10.0);
+                    r.fill_circle(meta_r.right - txt_w - 6.0, cr.top + card_h * 0.5, 2.8, live_col);
+                    r.draw_text(&live_txt, meta_r, TextStyle::Micro, live_col, TextAlign::Right, true);
+                } else if is_post {
+                    r.draw_text("MS", meta_r, TextStyle::Micro, dim, TextAlign::Right, true);
+                } else {
+                    let date_col = if date_part == "Bugün" { accent } else { dim };
+                    r.draw_text(date_part, meta_r, TextStyle::Micro, date_col, TextAlign::Right, true);
+                }
+            }
+            return;
+        }
+
         let card = area;
         r.fill_rounded_rect(card, 14.0, surf);
 
@@ -2499,6 +2879,7 @@ fn render_tab_plugins(
                     y += if detail.is_empty() { 30.0 } else { 39.0 };
                 }
                 PluginNode::DeviceCards(_) => {}
+                PluginNode::MatchCards { .. } => {}
                 PluginNode::Buttons(btns) => {
                     let gap = 8.0;
                     let bw = ((inner_w - gap * (btns.len() as f32 - 1.0)) / btns.len() as f32)

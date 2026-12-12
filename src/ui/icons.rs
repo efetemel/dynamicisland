@@ -483,3 +483,20 @@ pub fn draw_whatsapp_logo(r: &D2DRenderer, cx: f32, cy: f32, size: f32, color: C
     r.fill_circle(p1.0, p1.1, (size * 0.085).max(1.3), color);
     r.fill_circle(p3.0, p3.1, (size * 0.085).max(1.3), color);
 }
+
+/// Crisp eye-off icon for hiding the island into the system tray.
+pub fn draw_eye_off(r: &D2DRenderer, cx: f32, cy: f32, size: f32, color: Color) {
+    let rx = size * 0.48;
+    let ry = size * 0.28;
+    // Upper & lower eye arcs approximated cleanly with symmetric segments
+    r.draw_line(cx - rx, cy, cx - rx * 0.45, cy - ry, 1.4, color);
+    r.draw_line(cx - rx * 0.45, cy - ry, cx + rx * 0.45, cy - ry, 1.4, color);
+    r.draw_line(cx + rx * 0.45, cy - ry, cx + rx, cy, 1.4, color);
+    r.draw_line(cx - rx, cy, cx - rx * 0.45, cy + ry, 1.4, color);
+    r.draw_line(cx - rx * 0.45, cy + ry, cx + rx * 0.45, cy + ry, 1.4, color);
+    r.draw_line(cx + rx * 0.45, cy + ry, cx + rx, cy, 1.4, color);
+    // Pupil dot
+    r.stroke_circle(cx, cy, size * 0.14, 1.3, color);
+    // Diagonal slash
+    r.draw_line(cx - rx * 0.78, cy - ry * 1.35, cx + rx * 0.78, cy + ry * 1.35, 1.5, color);
+}

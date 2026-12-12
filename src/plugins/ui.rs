@@ -19,6 +19,31 @@ pub struct PluginDeviceCard {
 }
 
 #[derive(Debug, Clone)]
+pub struct PluginFilterChip {
+    pub id: String,
+    pub label: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PluginMatchCard {
+    pub league: String,
+    pub home_name: String,
+    pub home_abbr: String,
+    pub home_color: String,
+    pub home_logo: String,
+    pub home_score: String,
+    pub away_name: String,
+    pub away_abbr: String,
+    pub away_color: String,
+    pub away_logo: String,
+    pub away_score: String,
+    pub time_label: String,
+    pub state: String,
+    pub status_detail: String,
+}
+
+#[derive(Debug, Clone)]
 pub enum PluginNode {
     Heading(String),
     Label { text: String, muted: bool },
@@ -32,6 +57,14 @@ pub enum PluginNode {
         tone: String,
     },
     DeviceCards(Vec<PluginDeviceCard>),
+    MatchCards {
+        filters: Vec<PluginFilterChip>,
+        items: Vec<PluginMatchCard>,
+        page_label: String,
+        can_prev: bool,
+        can_next: bool,
+        empty_text: String,
+    },
     Buttons(Vec<PluginButton>),
     PillBadge(String),
 }
@@ -139,6 +172,67 @@ pub fn parse_render_tree(val: Dynamic) -> PluginRenderTree {
                         tree.nodes.push(PluginNode::DeviceCards(cards));
                     }
                 }
+            }
+            "match_cards" => {
+                let mut filters = Vec::new();
+                if let Some(f_arr) = map.get("filters").and_then(|v| v.clone().into_array().ok()) {
+                    for f in f_arr {
+                        if let Some(fm) = f.try_cast::<Map>() {
+                            let id = get_str(&fm, "id").unwrap_or_default();
+                            let label = get_str(&fm, "label").unwrap_or_default();
+                            let active = fm
+                                .get("active")
+                                .and_then(|v| v.as_bool().ok())
+                                .unwrap_or(false);
+                            if !id.is_empty() && !label.is_empty() {
+                                filters.push(PluginFilterChip { id, label, active });
+                            }
+                        }
+                    }
+                }
+                let mut items = Vec::new();
+                if let Some(m_arr) = map.get("items").and_then(|v| v.clone().into_array().ok()) {
+                    for m in m_arr {
+                        if let Some(mm) = m.try_cast::<Map>() {
+                            items.push(PluginMatchCard {
+                                league: get_str(&mm, "league").unwrap_or_default(),
+                                home_name: get_str(&mm, "home_name").unwrap_or_default(),
+                                home_abbr: get_str(&mm, "home_abbr").unwrap_or_default(),
+                                home_color: get_str(&mm, "home_color")
+                                    .unwrap_or_else(|| "#3B82F6".to_string()),
+                                home_logo: get_str(&mm, "home_logo").unwrap_or_default(),
+                                home_score: get_str(&mm, "home_score").unwrap_or_default(),
+                                away_name: get_str(&mm, "away_name").unwrap_or_default(),
+                                away_abbr: get_str(&mm, "away_abbr").unwrap_or_default(),
+                                away_color: get_str(&mm, "away_color")
+                                    .unwrap_or_else(|| "#64748B".to_string()),
+                                away_logo: get_str(&mm, "away_logo").unwrap_or_default(),
+                                away_score: get_str(&mm, "away_score").unwrap_or_default(),
+                                time_label: get_str(&mm, "time_label").unwrap_or_default(),
+                                state: get_str(&mm, "state").unwrap_or_else(|| "pre".to_string()),
+                                status_detail: get_str(&mm, "status_detail").unwrap_or_default(),
+                            });
+                        }
+                    }
+                }
+                let page_label = get_str(&map, "page_label").unwrap_or_default();
+                let can_prev = map
+                    .get("can_prev")
+                    .and_then(|v| v.as_bool().ok())
+                    .unwrap_or(false);
+                let can_next = map
+                    .get("can_next")
+                    .and_then(|v| v.as_bool().ok())
+                    .unwrap_or(false);
+                let empty_text = get_str(&map, "empty_text").unwrap_or_default();
+                tree.nodes.push(PluginNode::MatchCards {
+                    filters,
+                    items,
+                    page_label,
+                    can_prev,
+                    can_next,
+                    empty_text,
+                });
             }
             "buttons" => {
                 if let Some(items) = map.get("items").and_then(|v| v.clone().into_array().ok()) {

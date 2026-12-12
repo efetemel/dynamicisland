@@ -1,4 +1,5 @@
 pub mod calendar;
+pub mod fixtures;
 pub mod lyrics;
 pub mod media;
 pub mod notifications;
@@ -9,7 +10,7 @@ pub mod weather;
 
 use crate::config::AppConfig;
 use lyrics::{LyricsRequest, LyricsSnapshot};
-use media::{MediaCommand, MediaSnapshot};
+use media::{MediaCommand, MediaFilterConfig, MediaSnapshot};
 use notifications::{NotificationCommand, NotificationsSnapshot};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,7 @@ pub struct Providers {
     pub system: SystemMonitor,
     pub media: Arc<Mutex<MediaSnapshot>>,
     pub media_tx: Sender<MediaCommand>,
+    pub media_filter: Arc<Mutex<MediaFilterConfig>>,
     pub lyrics: Arc<Mutex<LyricsSnapshot>>,
     pub lyrics_tx: Sender<LyricsRequest>,
     pub weather: Arc<Mutex<WeatherSnapshot>>,
@@ -33,7 +35,15 @@ impl Providers {
         let system = SystemMonitor::new();
 
         let media = Arc::new(Mutex::new(MediaSnapshot::default()));
-        let media_tx = media::spawn_media_worker(media.clone(), notify_redraw.clone());
+        let media_filter = Arc::new(Mutex::new(MediaFilterConfig {
+            filter_social: cfg.media_filter_social,
+            ignore_browsers: cfg.media_ignore_browsers,
+        }));
+        let media_tx = media::spawn_media_worker(
+            media.clone(),
+            media_filter.clone(),
+            notify_redraw.clone(),
+        );
 
         let lyrics = Arc::new(Mutex::new(LyricsSnapshot::default()));
         let lyrics_tx = lyrics::spawn_lyrics_worker(lyrics.clone(), notify_redraw.clone());
@@ -61,6 +71,7 @@ impl Providers {
             system,
             media,
             media_tx,
+            media_filter,
             lyrics,
             lyrics_tx,
             weather,
@@ -68,6 +79,12 @@ impl Providers {
             notifications,
             notif_tx,
         }
+    }
+
+    pub fn update_media_filter(&self, filter_social: bool, ignore_browsers: bool) {
+        let mut f = self.media_filter.lock().unwrap();
+        f.filter_social = filter_social;
+        f.ignore_browsers = ignore_browsers;
     }
 
     pub fn update_weather_city(&self, city: &str) {

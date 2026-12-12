@@ -57,6 +57,7 @@ const ISLAND_CLASS: PCWSTR = w!("DynamicIslandOverlayWindow");
 const TIMER_POLL: usize = 2;
 const WM_APP_REDRAW: u32 = WM_APP + 1;
 const WM_APP_SETTINGS_UPDATE: u32 = WM_APP + 2;
+const WM_APP_FIXTURES_READY: u32 = WM_APP + 3;
 
 const CANVAS_W_DIP: f32 = 660.0;
 const CANVAS_H_DIP: f32 = 380.0;
@@ -105,6 +106,7 @@ struct AppState {
     cached_thumb: Option<ID2D1Bitmap1>,
     cached_thumb_color: Option<config::theme::Color>,
     device_icons: DeviceIconSet,
+    team_logos: std::collections::HashMap<String, ID2D1Bitmap1>,
 
     screenshot_last: Option<providers::screenshot::ScreenshotResult>,
     screenshot_preview: Option<ID2D1Bitmap1>,
@@ -242,7 +244,16 @@ fn main() {
             cfg.peripherals_headset,
             cfg.peripherals_keyboard,
         );
-        let mut plugins = PluginManager::new(peripherals);
+        let notify_fixtures: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = PostMessageW(
+                HWND(hwnd_raw as *mut _),
+                WM_APP_FIXTURES_READY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        });
+        let fixtures = providers::fixtures::FixturesHandle::start(Some(notify_fixtures));
+        let mut plugins = PluginManager::new(peripherals, fixtures);
         plugins.reload(&cfg.disabled_plugins);
 
         let mut anim = IslandAnimator::new(
@@ -305,6 +316,7 @@ fn main() {
             cached_thumb: None,
             cached_thumb_color: None,
             device_icons,
+            team_logos: std::collections::HashMap::new(),
             screenshot_last: None,
             screenshot_preview: None,
             screenshot_copied_until: None,
@@ -848,6 +860,7 @@ impl AppState {
             lyrics: &lyrics,
             lyrics_mode: self.lyrics_mode,
             device_icons: &self.device_icons,
+            team_logos: &self.team_logos,
             system: &self.providers.system.snapshot,
             weather: &weather,
             notifications: &notifications,
@@ -928,6 +941,13 @@ impl AppState {
                 }
             }
             UiAction::OpenSettings => self.open_settings(),
+            UiAction::HideIsland => {
+                self.manually_hidden = true;
+                self.expanded = false;
+                self.hover_enter_since = None;
+                self.hover_leave_since = None;
+                self.sync_targets();
+            }
             UiAction::MediaPlayPause => {
                 let _ = self.providers.media_tx.send(MediaCommand::TogglePlayPause);
             }
@@ -1021,6 +1041,7 @@ impl AppState {
             }
             UiAction::PluginReload => {
                 self.plugins.peripherals.request_refresh();
+                self.plugins.fixtures.request_refresh();
                 self.plugins.reload(&self.cfg.disabled_plugins);
                 self.dirty = true;
             }
@@ -1181,6 +1202,30 @@ impl AppState {
             return;
         }
 
+        if in_body && self.active_tab == IslandTab::Plugins {
+            let active_match_plugin = self
+                .plugins
+                .enabled_plugins()
+                .into_iter()
+                .find(|(idx, _)| *idx == self.plugins.active_index)
+                .or_else(|| self.plugins.enabled_plugins().into_iter().next())
+                .filter(|(_, p)| {
+                    p.tree
+                        .nodes
+                        .iter()
+                        .any(|n| matches!(n, plugins::ui::PluginNode::MatchCards { .. }))
+                })
+                .map(|(_, p)| p.manifest.id.clone());
+
+            if let Some(pid) = active_match_plugin {
+                let action = if step < 0 { "prev" } else { "next" };
+                if self.plugins.dispatch_action(&pid, action) {
+                    self.dirty = true;
+                }
+                return;
+            }
+        }
+
         // Otherwise scroll through enabled menus/tabs smoothly
         let tabs = &self.cfg.enabled_tabs;
         if tabs.len() <= 1 {
@@ -1248,6 +1293,10 @@ impl AppState {
         if data.reload_plugins {
             self.plugins.reload(&self.cfg.disabled_plugins);
         }
+        self.providers.update_media_filter(
+            self.cfg.media_filter_social,
+            self.cfg.media_ignore_browsers,
+        );
         self.plugins.peripherals.update_flags(
             self.cfg.peripherals_enabled,
             self.cfg.peripherals_mouse,
@@ -1288,6 +1337,16 @@ unsafe extern "system" fn island_wnd_proc(
         }
         WM_APP_SETTINGS_UPDATE => {
             state.apply_settings_update();
+            LRESULT(0)
+        }
+        WM_APP_FIXTURES_READY => {
+            for (url, bytes) in state.plugins.fixtures.copy_new_logos(&state.team_logos) {
+                if let Some(bmp) = state.renderer.decode_bitmap(&bytes) {
+                    state.team_logos.insert(url, bmp);
+                }
+            }
+            state.plugins.force_tick_plugin("match-fixtures");
+            state.dirty = true;
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
