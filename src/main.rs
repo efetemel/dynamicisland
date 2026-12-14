@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+#![allow(dead_code)]
 
 mod config;
 mod plugins;
@@ -24,33 +25,41 @@ use ui::tray::{
     WM_TRAY_ICON,
 };
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
+    RECT, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, ValidateRect, HDC, HMONITOR,
     MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    AttachThreadInput, CreateMutexW, GetCurrentThreadId,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, ShellExecuteW, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowRect, IsZoomed, LoadCursorW,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, LoadCursorW,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MSG, PM_REMOVE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG,
+    PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const ISLAND_CLASS: PCWSTR = w!("DynamicIslandOverlayWindow");
@@ -58,6 +67,36 @@ const TIMER_POLL: usize = 2;
 const WM_APP_REDRAW: u32 = WM_APP + 1;
 const WM_APP_SETTINGS_UPDATE: u32 = WM_APP + 2;
 const WM_APP_FIXTURES_READY: u32 = WM_APP + 3;
+const WM_APP_SHOW_INSTANCE: u32 = WM_APP + 4;
+const WM_APP_PLUGINS_READY: u32 = WM_APP + 5;
+
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    unsafe {
+        let handle = CreateMutexW(None, false, w!("Local\\DynamicIslandSingleInstanceMutex")).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            if let Ok(existing) = FindWindowW(ISLAND_CLASS, None) {
+                if !existing.0.is_null() {
+                    let _ = PostMessageW(existing, WM_APP_SHOW_INSTANCE, WPARAM(0), LPARAM(0));
+                }
+            }
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
 
 const CANVAS_W_DIP: f32 = 660.0;
 const CANVAS_H_DIP: f32 = 380.0;
@@ -69,6 +108,13 @@ enum WindowOcclusion {
     Fullscreen,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ActiveDrag {
+    Volume { left: f32, width: f32 },
+    Brightness { left: f32, width: f32 },
+    MediaSeek { left: f32, width: f32 },
+}
+
 struct AppState {
     hwnd: HWND,
     renderer: D2DRenderer,
@@ -78,6 +124,10 @@ struct AppState {
     i18n: I18n,
     providers: Providers,
     plugins: PluginManager,
+    quick_controls: providers::quick_controls::QuickControlsHandle,
+    qc_section: usize,
+    audio_dropdown_open: bool,
+    dragging: Option<ActiveDrag>,
     anim: IslandAnimator,
     anim_active: bool,
     dirty: bool,
@@ -86,12 +136,16 @@ struct AppState {
 
     expanded: bool,
     manually_hidden: bool,
+    docked_notch: bool,
+    notch_hovered: bool,
+    window_hidden_for_fs: bool,
     occlusion: WindowOcclusion,
     occlusion_tick_div: u8,
     click_through: bool,
     hover_enter_since: Option<Instant>,
     hover_leave_since: Option<Instant>,
     hover_pos: Option<(f32, f32)>,
+    last_hovered_hit: Option<usize>,
 
     active_tab: IslandTab,
     cal_year: i32,
@@ -118,6 +172,7 @@ struct AppState {
 
     last_peek_seq: u64,
     peek_until: Option<Instant>,
+    battery_alerts: providers::peripherals::BatteryAlertTracker,
 
     tray: Option<TrayIcon>,
     settings_hwnd: Option<HWND>,
@@ -158,6 +213,10 @@ fn enumerate_monitors() -> Vec<RECT> {
 }
 
 fn main() {
+    let Some(_instance_guard) = acquire_single_instance() else {
+        return;
+    };
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -252,9 +311,37 @@ fn main() {
                 LPARAM(0),
             );
         });
+        let notify_plugins: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = PostMessageW(
+                HWND(hwnd_raw as *mut _),
+                WM_APP_PLUGINS_READY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        });
         let fixtures = providers::fixtures::FixturesHandle::start(Some(notify_fixtures));
-        let mut plugins = PluginManager::new(peripherals, fixtures);
-        plugins.reload(&cfg.disabled_plugins);
+        let audio = providers::audio::AudioHandle::start(Some(notify_plugins.clone()));
+        let clipboard = providers::clipboard::ClipboardHandle::start(Some(notify_plugins.clone()));
+        let ping = providers::ping::PingHandle::start(Some(notify_plugins.clone()));
+        let markets = providers::markets::MarketsHandle::start(Some(notify_plugins.clone()));
+        let steam = providers::steam::SteamHandle::start(Some(notify_plugins.clone()));
+        let timer = providers::timer::TimerHandle::new();
+        let translate =
+            providers::translate::TranslateHandle::start(clipboard.clone(), Some(notify_plugins));
+        let colorpicker = providers::colorpicker::ColorPickerHandle::new();
+        let mut plugins = PluginManager::new(
+            peripherals,
+            fixtures,
+            audio,
+            clipboard,
+            ping,
+            markets,
+            steam,
+            timer,
+            translate,
+            colorpicker,
+        );
+        plugins.reload(&cfg.disabled_plugins, &cfg.plugin_order);
 
         let mut anim = IslandAnimator::new(
             cfg.pill_width,
@@ -282,7 +369,19 @@ fn main() {
         }
         let today = Local::now().date_naive();
         let tray = TrayIcon::new(hwnd, i18n.t("app_name"));
+        let hwnd_qc_raw = hwnd.0 as isize;
+        let quick_controls = providers::quick_controls::QuickControlsHandle::start(Some(Arc::new(
+            move || {
+                let _ = PostMessageW(
+                    HWND(hwnd_qc_raw as *mut _),
+                    WM_APP_REDRAW,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            },
+        )));
 
+        let initial_notch = cfg.display_mode == DisplayMode::TeardropNotch;
         let mut state = Box::new(AppState {
             hwnd,
             renderer,
@@ -293,6 +392,10 @@ fn main() {
             i18n,
             providers,
             plugins,
+            quick_controls,
+            qc_section: 0,
+            audio_dropdown_open: false,
+            dragging: None,
             anim,
             anim_active: false,
             dirty: false,
@@ -300,12 +403,16 @@ fn main() {
             last_sec_tick: Instant::now(),
             expanded: false,
             manually_hidden: false,
+            docked_notch: initial_notch,
+            notch_hovered: false,
+            window_hidden_for_fs: false,
             occlusion: WindowOcclusion::None,
             occlusion_tick_div: 0,
             click_through: true,
             hover_enter_since: None,
             hover_leave_since: None,
             hover_pos: None,
+            last_hovered_hit: None,
             cal_year: today.year(),
             cal_month: today.month(),
             notif_scroll: 0,
@@ -325,11 +432,18 @@ fn main() {
             lyrics_manual_scroll_until: None,
             last_peek_seq: 0,
             peek_until: None,
+            battery_alerts: providers::peripherals::BatteryAlertTracker::default(),
             tray: Some(tray),
             settings_hwnd: None,
             pending_settings: Arc::new(Mutex::new(None)),
         });
 
+        state.anim.theme_dark_anim.snap(if state.cfg.color_mode == config::theme::ColorMode::Dark { 1.0 } else { 0.0 });
+        {
+            let a = state.plugins.audio.snapshot();
+            state.anim.mic_mute_anim.snap(if a.mic_muted { 1.0 } else { 0.0 });
+            state.anim.vol_mute_anim.snap(if a.master_muted { 1.0 } else { 0.0 });
+        }
         state.sync_targets();
         state.render_frame(false);
 
@@ -382,9 +496,63 @@ fn main() {
 }
 
 impl AppState {
+    fn active_monitor_rect(&self) -> RECT {
+        if self.monitors.is_empty() {
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        } else {
+            self.monitors[self.cfg.monitor_index.min(self.monitors.len() - 1)]
+        }
+    }
+
+    fn is_equalizer_visible(&self, has_session: bool, is_playing: bool, show_peek: bool) -> bool {
+        if !has_session
+            || !is_playing
+            || self.window_hidden_for_fs
+            || self.anim.visibility.value <= 0.1
+        {
+            return false;
+        }
+        if !self.expanded {
+            // Only visible in compact pill (not tucked into a 68x11 teardrop notch)
+            !self.docked_notch || show_peek
+        } else {
+            // Visible as corner equalizer badge in unified Media tab across all themes
+            self.active_tab == IslandTab::Media && !self.lyrics_mode
+        }
+    }
+
+    fn recover_d2d_target(&mut self) {
+        let phys_w = (CANVAS_W_DIP * self.dpi_scale).round() as u32;
+        let phys_h = (CANVAS_H_DIP * self.dpi_scale).round() as u32;
+        if let Ok(new_renderer) = D2DRenderer::new(self.hwnd, phys_w, phys_h, self.dpi_scale) {
+            self.renderer = new_renderer;
+            self.cached_thumb = None;
+            self.cached_thumb_version = 0;
+            self.screenshot_preview = None;
+            self.team_logos.clear();
+            self.device_icons = DeviceIconSet {
+                mouse: self
+                    .renderer
+                    .decode_bitmap(include_bytes!("../assets/devices/aj159pro.png")),
+                headset: self
+                    .renderer
+                    .decode_bitmap(include_bytes!("../assets/devices/blackshark_v2_pro.png")),
+                keyboard: self
+                    .renderer
+                    .decode_bitmap(include_bytes!("../assets/devices/rampage_loyal_pro.png")),
+            };
+            self.dirty = true;
+        }
+    }
+
     fn reposition_to_monitor(&mut self) {
         self.monitors = enumerate_monitors();
-        let mon = self.monitors[self.cfg.monitor_index.min(self.monitors.len() - 1)];
+        let mon = self.active_monitor_rect();
         let phys_w = (CANVAS_W_DIP * self.dpi_scale).round() as i32;
         let phys_h = (CANVAS_H_DIP * self.dpi_scale).round() as i32;
         let px = mon.left + ((mon.right - mon.left) - phys_w) / 2;
@@ -423,7 +591,7 @@ impl AppState {
                 }
             }
 
-            // 2. Inspect foreground window on the island's monitor (YouTube fullscreen, Brave/Chrome maximized, etc.)
+            // 2. Inspect foreground window on the island's monitor (CS2, DX12/Vulkan/4:3 stretched, YouTube fullscreen, maximized)
             let fg = GetForegroundWindow();
             if fg.0.is_null() || fg == self.hwnd || Some(fg) == self.settings_hwnd {
                 return WindowOcclusion::None;
@@ -442,16 +610,18 @@ impl AppState {
                 }
             }
 
-            let target_mon = self.monitors[self.cfg.monitor_index.min(self.monitors.len() - 1)];
+            // Compare live HMONITOR handles so resolution changes (e.g. CS2 4:3 stretched) never break matching!
+            let island_mon_handle = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
             let fg_mon_handle = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if fg_mon_handle != island_mon_handle {
+                return WindowOcclusion::None;
+            }
+
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
             if !GetMonitorInfoW(fg_mon_handle, &mut mi).as_bool() {
-                return WindowOcclusion::None;
-            }
-            if mi.rcMonitor != target_mon {
                 return WindowOcclusion::None;
             }
 
@@ -460,12 +630,18 @@ impl AppState {
                 return WindowOcclusion::None;
             }
 
-            // Borderless / HTML5 fullscreen (YouTube fullscreen in Brave/Chrome, VLC, F11, borderless games)
+            let mut ext_rect = wrect;
+            let _ = DwmGetWindowAttribute(
+                fg,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut ext_rect as *mut RECT as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            );
+
+            // Borderless / Flip-Model / Stretched / HTML5 fullscreen
             if self.cfg.hide_in_fullscreen
-                && wrect.left <= target_mon.left
-                && wrect.top <= target_mon.top
-                && wrect.right >= target_mon.right
-                && wrect.bottom >= target_mon.bottom
+                && (is_rect_covering_monitor(wrect, mi.rcMonitor)
+                    || is_rect_covering_monitor(ext_rect, mi.rcMonitor))
             {
                 return WindowOcclusion::Fullscreen;
             }
@@ -531,14 +707,31 @@ impl AppState {
     }
 
     fn sync_targets(&mut self) {
+        let fs_blocked = self.is_fullscreen_blocked();
+        if fs_blocked && !self.window_hidden_for_fs {
+            self.window_hidden_for_fs = true;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        } else if !fs_blocked && self.window_hidden_for_fs {
+            self.window_hidden_for_fs = false;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            self.ensure_topmost();
+        }
+
         let peek_active = self
             .peek_until
             .map(|t| Instant::now() < t)
             .unwrap_or(false);
 
         let hidden = self.manually_hidden
-            || self.is_fullscreen_blocked()
-            || (!self.expanded && !peek_active && self.is_effectively_autohide());
+            || fs_blocked
+            || (!self.expanded
+                && !self.docked_notch
+                && !peek_active
+                && self.is_effectively_autohide());
 
         if hidden {
             self.anim.visibility.set_target(0.0);
@@ -546,6 +739,7 @@ impl AppState {
             self.anim.width.set_target(self.cfg.pill_width * 0.7);
             self.anim.height.set_target(12.0);
             self.anim.radius.set_target(6.0);
+            self.anim.y_offset.set_target(self.cfg.top_offset);
         } else if self.expanded {
             self.ensure_topmost();
             self.anim.visibility.set_target(1.0);
@@ -553,6 +747,21 @@ impl AppState {
             self.anim.width.set_target(self.cfg.panel_width);
             self.anim.height.set_target(self.cfg.panel_height);
             self.anim.radius.set_target(self.cfg.panel_corner_radius);
+            self.anim.y_offset.set_target(self.cfg.top_offset);
+        } else if self.docked_notch && !peek_active {
+            self.ensure_topmost();
+            self.anim.visibility.set_target(1.0);
+            self.anim.expand.set_target(0.0);
+            if self.notch_hovered {
+                self.anim.width.set_target(96.0);
+                self.anim.height.set_target(24.0);
+                self.anim.radius.set_target(14.0);
+            } else {
+                self.anim.width.set_target(68.0);
+                self.anim.height.set_target(11.0);
+                self.anim.radius.set_target(10.0);
+            }
+            self.anim.y_offset.set_target(0.0);
         } else {
             self.ensure_topmost();
             self.anim.visibility.set_target(1.0);
@@ -569,8 +778,8 @@ impl AppState {
             self.anim.width.set_target(pill_w);
             self.anim.height.set_target(pill_h);
             self.anim.radius.set_target(pill_r);
+            self.anim.y_offset.set_target(self.cfg.top_offset);
         }
-        self.anim.y_offset.set_target(self.cfg.top_offset);
         self.start_anim();
     }
 
@@ -590,14 +799,21 @@ impl AppState {
                 }
                 self.sync_targets();
             }
-            if self.expanded && !self.is_fullscreen_blocked() {
-                self.ensure_topmost();
-            }
         }
+
+        // Keep Ping ICMP worker awake ONLY while the user is actually viewing Control Center -> Ping
+        let ping_visible = self.expanded
+            && self.active_tab == IslandTab::ControlCenter
+            && self.qc_section == 2;
+        self.plugins.ping.set_visible(ping_visible);
 
         // 1. Check notification peek arrival
         {
-            let notif = self.providers.notifications.lock().unwrap();
+            let notif = self
+                .providers
+                .notifications
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if notif.latest_peek_seq != self.last_peek_seq {
                 self.last_peek_seq = notif.latest_peek_seq;
                 let secs = self.cfg.notif_peek_duration_secs.clamp(2, 12) as u64;
@@ -616,7 +832,7 @@ impl AppState {
         // 2. Top-center mouse hover detection (zero global hook needed!)
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt).is_ok() } {
-            let mon = self.monitors[self.cfg.monitor_index.min(self.monitors.len() - 1)];
+            let mon = self.active_monitor_rect();
             let phys_w = (CANVAS_W_DIP * self.dpi_scale).round() as i32;
             let win_left = mon.left + ((mon.right - mon.left) - phys_w) / 2;
             let win_top = mon.top;
@@ -643,10 +859,25 @@ impl AppState {
                 && local_y <= self.island_bounds.bottom + 4.0;
 
             // Dynamically pass ALL clicks through when cursor is outside the exact visible island!
-            self.set_click_through(!in_island_exact);
+            let in_notch_zone = self.docked_notch
+                && !self.expanded
+                && !self.manually_hidden
+                && !self.is_fullscreen_blocked()
+                && (local_x - center_x).abs() <= 54.0
+                && local_y >= 0.0
+                && local_y <= 26.0;
+
+            self.set_click_through(!(in_island_exact || in_notch_zone));
 
             if !self.manually_hidden && !self.is_fullscreen_blocked() {
-                if !self.expanded {
+                if self.docked_notch && !self.expanded {
+                    // Teardrop notch mode: hover peeks slightly downward; click restores!
+                    if in_notch_zone != self.notch_hovered {
+                        self.notch_hovered = in_notch_zone;
+                        self.sync_targets();
+                    }
+                    self.hover_enter_since = None;
+                } else if !self.expanded {
                     if in_island_exact || in_top_edge {
                         let since = *self.hover_enter_since.get_or_insert(now);
                         if now.duration_since(since)
@@ -702,8 +933,61 @@ impl AppState {
                 }
                 needs_redraw = true;
             }
-            if self.plugins.tick() {
+            if self.expanded && !self.is_fullscreen_blocked() {
+                self.ensure_topmost();
+            }
+            // Only evaluate Rhai plugins when the Plugins tab is actually open & visible
+            if self.expanded && self.active_tab == IslandTab::Plugins && self.plugins.tick() {
                 needs_redraw = true;
+            }
+            // Keep mic & master mute spring icons synced even when toggled externally (keyboard / taskbar)
+            if self.expanded && self.active_tab == IslandTab::ControlCenter {
+                let a = self.plugins.audio.snapshot();
+                let want_mic = if a.mic_muted { 1.0 } else { 0.0 };
+                let want_vol = if a.master_muted { 1.0 } else { 0.0 };
+                if (self.anim.mic_mute_anim.target - want_mic).abs() > 0.01 {
+                    self.anim.mic_mute_anim.set_target(want_mic);
+                    trigger_anim = true;
+                }
+                if (self.anim.vol_mute_anim.target - want_vol).abs() > 0.01 {
+                    self.anim.vol_mute_anim.set_target(want_vol);
+                    trigger_anim = true;
+                }
+            }
+            if let Some(msg) = self.plugins.timer.take_finished_alert() {
+                self.providers
+                    .notifications
+                    .lock()
+                    .unwrap()
+                    .push_local_notification("Zamanlayıcı", "Süre Doldu", msg);
+                self.plugins.force_tick_plugin("quick-timer");
+                needs_redraw = true;
+            }
+            if self.cfg.peripherals_enabled {
+                let p_snap = self.plugins.peripherals.snapshot();
+                let alerts = self.battery_alerts.check(&p_snap);
+                if !alerts.is_empty() {
+                    let mut n = self.providers.notifications.lock().unwrap();
+                    for a in alerts {
+                        let (title, body) = match a.threshold {
+                            10 => (
+                                format!("{} — Kritik Pil (% {})", a.device_name, a.battery)
+                                    .replace("% ", "%"),
+                                "Şarj çok düşük, en kısa sürede şarja takın.",
+                            ),
+                            20 => (
+                                format!("{} — Düşük Pil (%{})", a.device_name, a.battery),
+                                "Pil azalıyor, şarja takmanız önerilir.",
+                            ),
+                            _ => (
+                                format!("{} — Pil %{}", a.device_name, a.battery),
+                                "Pil yarıya indi.",
+                            ),
+                        };
+                        n.push_local_notification("Pil Durumu", title, body);
+                    }
+                    needs_redraw = true;
+                }
             }
             if visible {
                 let now_local = Local::now();
@@ -725,20 +1009,28 @@ impl AppState {
         }
 
         // 4. Synced lyrics / Turkish subtitles live line tracking (20ms cadence when visible)
-        if self.expanded && self.active_tab == IslandTab::Media && self.lyrics_mode {
+        if self.expanded && self.active_tab == IslandTab::Media {
             self.sync_lyrics_request(false);
             let manual_scrolling = self
                 .lyrics_manual_scroll_until
                 .map(|t| now < t)
                 .unwrap_or(false);
             if !manual_scrolling {
-                let (has_session, live_pos) = {
-                    let m = self.providers.media.lock().unwrap();
-                    (m.has_session, m.live_position_secs())
+                let (has_session, is_playing, live_pos) = {
+                    let m = self
+                        .providers
+                        .media
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    (m.has_session, m.is_playing, m.live_position_secs())
                 };
                 if has_session {
                     let active_idx = {
-                        let l = self.providers.lyrics.lock().unwrap();
+                        let l = self
+                            .providers
+                            .lyrics
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         l.active_index(live_pos)
                     };
                     if let Some(idx) = active_idx {
@@ -747,6 +1039,8 @@ impl AppState {
                             self.anim.lyrics_scroll.set_target(target);
                             self.start_anim();
                         }
+                    } else if is_playing && !self.anim_active {
+                        self.dirty = true;
                     }
                 }
             }
@@ -754,7 +1048,7 @@ impl AppState {
     }
 
     fn sync_lyrics_request(&mut self, force_retry: bool) {
-        if !self.lyrics_mode {
+        if !self.lyrics_mode && !(self.expanded && self.active_tab == IslandTab::Media) {
             return;
         }
         let (has_session, title, artist, source_app, duration_secs) = {
@@ -790,9 +1084,17 @@ impl AppState {
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
 
+        let show_peek = self
+            .peek_until
+            .map(|t| now < t)
+            .unwrap_or(false);
         let eq_active = {
-            let m = self.providers.media.lock().unwrap();
-            m.has_session && m.is_playing && !self.expanded && self.anim.visibility.value > 0.1
+            let m = self
+                .providers
+                .media
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.is_equalizer_visible(m.has_session, m.is_playing, show_peek)
         };
 
         let moving = self.anim.step(
@@ -812,7 +1114,11 @@ impl AppState {
     fn render_frame(&mut self, immediate_present: bool) {
         // Zero-copy media metadata; only decode thumbnail bytes when track actually changes
         let (media, new_thumb_bytes) = {
-            let guard = self.providers.media.lock().unwrap();
+            let guard = self
+                .providers
+                .media
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let meta = guard.clone_meta();
             let bytes = if guard.thumbnail_version != self.cached_thumb_version {
                 guard.thumbnail_bytes.clone()
@@ -835,9 +1141,25 @@ impl AppState {
             }
         }
 
-        let weather = self.providers.weather.lock().unwrap().clone();
-        let notifications = self.providers.notifications.lock().unwrap().clone();
-        let lyrics = self.providers.lyrics.lock().unwrap().clone();
+        let weather = self
+            .providers
+            .weather
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let notifications = self
+            .providers
+            .notifications
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let lyrics = self
+            .providers
+            .lyrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let quick_controls_snap = self.quick_controls.snapshot();
 
         let palette = self.cfg.palette();
         let show_peek = self
@@ -873,28 +1195,38 @@ impl AppState {
                 .map(|t| Instant::now() < t)
                 .unwrap_or(false),
             plugins: &self.plugins,
+            quick_controls: &quick_controls_snap,
+            qc_section: self.qc_section,
+            audio_dropdown_open: self.audio_dropdown_open,
+            docked_notch: self.docked_notch,
             canvas_w: CANVAS_W_DIP,
         };
 
         self.renderer.begin_draw();
         let (bounds, hits) = render_island(&self.renderer, &ctx);
-        if immediate_present {
-            self.renderer.end_draw_immediate();
+        let lost = if immediate_present {
+            self.renderer.end_draw_immediate()
         } else {
-            self.renderer.end_draw();
-        }
+            self.renderer.end_draw()
+        };
 
         self.island_bounds = bounds;
         self.hits = hits;
 
-        if media.has_session && media.is_playing && !self.expanded && self.anim.visibility.value > 0.1 {
+        if lost {
+            self.recover_d2d_target();
+            return;
+        }
+
+        if self.is_equalizer_visible(media.has_session, media.is_playing, show_peek) {
             self.start_anim();
         }
     }
 
     fn handle_click(&mut self, x: f32, y: f32) {
         let b = self.island_bounds;
-        if x < b.left || x > b.right || y < b.top || y > b.bottom {
+        let pad_bottom = if !self.expanded && self.docked_notch { 8.0 } else { 0.0 };
+        if x < b.left - 4.0 || x > b.right + 4.0 || y < b.top || y > b.bottom + pad_bottom {
             return;
         }
         if !self.expanded {
@@ -909,18 +1241,24 @@ impl AppState {
                 let has_media = self.providers.media.lock().unwrap().has_session;
                 self.active_tab = self.cfg.resolve_default_tab(has_media);
             }
+            self.notch_hovered = false;
             self.expanded = true;
             self.sync_targets();
             return;
         }
 
-        let hit = self.hits.iter().find(|h| h.contains(x, y)).cloned();
+        let hit = self.hits.iter().rev().find(|h| h.contains(x, y)).cloned();
         let Some(hit) = hit else {
+            if self.audio_dropdown_open {
+                self.audio_dropdown_open = false;
+                self.dirty = true;
+            }
             return;
         };
 
         match hit.action {
             UiAction::SelectTab(tab) => {
+                self.audio_dropdown_open = false;
                 if tab != self.active_tab {
                     let old_idx = self
                         .cfg
@@ -944,6 +1282,29 @@ impl AppState {
             UiAction::HideIsland => {
                 self.manually_hidden = true;
                 self.expanded = false;
+                self.docked_notch = false;
+                self.notch_hovered = false;
+                self.hover_enter_since = None;
+                self.hover_leave_since = None;
+                self.sync_targets();
+            }
+            UiAction::DockToNotch => {
+                self.docked_notch = true;
+                self.cfg.display_mode = DisplayMode::TeardropNotch;
+                let _ = self.cfg.save();
+                self.notch_hovered = false;
+                self.expanded = false;
+                self.hover_enter_since = None;
+                self.hover_leave_since = None;
+                self.sync_targets();
+            }
+            UiAction::RestoreFromNotch => {
+                self.docked_notch = false;
+                if self.cfg.display_mode == DisplayMode::TeardropNotch {
+                    self.cfg.display_mode = DisplayMode::AlwaysPill;
+                    let _ = self.cfg.save();
+                }
+                self.notch_hovered = false;
                 self.hover_enter_since = None;
                 self.hover_leave_since = None;
                 self.sync_targets();
@@ -971,6 +1332,10 @@ impl AppState {
                         .providers
                         .media_tx
                         .send(MediaCommand::SeekTo(ratio * dur));
+                }
+                self.dragging = Some(ActiveDrag::MediaSeek { left, width });
+                unsafe {
+                    SetCapture(self.hwnd);
                 }
             }
             UiAction::MediaSeekToSecs(secs) => {
@@ -1031,6 +1396,18 @@ impl AppState {
                 self.plugins.active_index = idx;
                 self.dirty = true;
             }
+            UiAction::PluginStep(delta) => {
+                let enabled = self.plugins.enabled_plugins();
+                if !enabled.is_empty() {
+                    let cur = enabled
+                        .iter()
+                        .position(|(idx, _)| *idx == self.plugins.active_index)
+                        .unwrap_or(0) as isize;
+                    let next = (cur + delta as isize).rem_euclid(enabled.len() as isize) as usize;
+                    self.plugins.active_index = enabled[next].0;
+                    self.dirty = true;
+                }
+            }
             UiAction::PluginAction {
                 plugin_id,
                 action_id,
@@ -1039,10 +1416,164 @@ impl AppState {
                     self.dirty = true;
                 }
             }
+            UiAction::AudioSetVolume { left, width } => {
+                let ratio = ((x - left) / width.max(1.0)).clamp(0.0, 1.0);
+                self.plugins
+                    .audio
+                    .send(providers::audio::AudioCommand::SetMasterVolume(ratio));
+                self.dragging = Some(ActiveDrag::Volume { left, width });
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.dirty = true;
+            }
+            UiAction::AudioToggleMute => {
+                self.audio_dropdown_open = false;
+                let cur_muted = self.plugins.audio.snapshot().master_muted;
+                self.anim.vol_mute_anim.set_target(if cur_muted { 0.0 } else { 1.0 });
+                self.plugins
+                    .audio
+                    .send(providers::audio::AudioCommand::ToggleMasterMute);
+                self.start_anim();
+            }
+            UiAction::AudioToggleDropdown => {
+                self.audio_dropdown_open = !self.audio_dropdown_open;
+                self.dirty = true;
+            }
+            UiAction::AudioSelectOutput(id) => {
+                self.audio_dropdown_open = false;
+                self.plugins
+                    .audio
+                    .send(providers::audio::AudioCommand::SetOutputDevice(id));
+                self.dirty = true;
+            }
+            UiAction::BrightnessSet { left, width } => {
+                let ratio = ((x - left) / width.max(1.0)).clamp(0.0, 1.0);
+                self.quick_controls.send(
+                    providers::quick_controls::QuickControlCommand::SetBrightness(ratio),
+                );
+                self.dragging = Some(ActiveDrag::Brightness { left, width });
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.dirty = true;
+            }
+            UiAction::QuickToggleWifi => {
+                self.quick_controls
+                    .send(providers::quick_controls::QuickControlCommand::ToggleWifi);
+                self.dirty = true;
+            }
+            UiAction::QuickToggleBluetooth => {
+                self.quick_controls
+                    .send(providers::quick_controls::QuickControlCommand::ToggleBluetooth);
+                self.dirty = true;
+            }
+            UiAction::QuickOpenMsSettings(uri) => {
+                self.quick_controls
+                    .send(providers::quick_controls::QuickControlCommand::OpenMsSettings(uri));
+            }
+            UiAction::QuickToggleLiveCaptions => {
+                self.quick_controls
+                    .send(providers::quick_controls::QuickControlCommand::ToggleLiveCaptions);
+                self.dirty = true;
+            }
+            UiAction::QuickSetSection(sec) => {
+                self.audio_dropdown_open = false;
+                self.qc_section = sec % 5;
+                self.dirty = true;
+            }
+            UiAction::QuickToggleMicMute => {
+                let cur_muted = self.plugins.audio.snapshot().mic_muted;
+                self.anim.mic_mute_anim.set_target(if cur_muted { 0.0 } else { 1.0 });
+                self.plugins
+                    .audio
+                    .send(providers::audio::AudioCommand::ToggleMicMute);
+                self.start_anim();
+            }
+            UiAction::QuickToggleColorMode => {
+                self.cfg.color_mode = match self.cfg.color_mode {
+                    config::theme::ColorMode::Dark => config::theme::ColorMode::Light,
+                    config::theme::ColorMode::Light => config::theme::ColorMode::Dark,
+                };
+                self.anim.theme_dark_anim.set_target(
+                    if self.cfg.color_mode == config::theme::ColorMode::Dark {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                );
+                let _ = self.cfg.save();
+                self.start_anim();
+            }
+            UiAction::ClipboardCopy(id) => {
+                self.plugins.clipboard.copy_entry(id);
+                self.dirty = true;
+            }
+            UiAction::ClipboardClear => {
+                self.plugins.clipboard.clear_unpinned();
+                self.dirty = true;
+            }
+            UiAction::PingSetTarget(id) => {
+                self.plugins.ping.set_target(&id);
+                self.dirty = true;
+            }
+            UiAction::PingToggleRun => {
+                self.plugins.ping.toggle_running();
+                self.dirty = true;
+            }
+            UiAction::TimerToggleRun => {
+                self.plugins.timer.toggle_run();
+                self.dirty = true;
+            }
+            UiAction::TimerReset => {
+                self.plugins.timer.reset();
+                self.dirty = true;
+            }
+            UiAction::TimerPreset(mins) => {
+                self.plugins.timer.set_preset_mins(mins);
+                self.dirty = true;
+            }
+            UiAction::TimerSetMode(sw) => {
+                self.plugins.timer.set_mode(sw);
+                self.dirty = true;
+            }
+            UiAction::ColorCopyHex => {
+                self.plugins.colorpicker.copy_hex();
+                self.dirty = true;
+            }
+            UiAction::ColorCopyRgb => {
+                self.plugins.colorpicker.copy_rgb();
+                self.dirty = true;
+            }
+            UiAction::ColorSelectHistory(idx) => {
+                self.plugins.colorpicker.select_history(idx);
+                self.dirty = true;
+            }
+            UiAction::PickScreenColor => {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                std::thread::sleep(Duration::from_millis(60));
+                let picked = providers::colorpicker::pick_screen_color_interactive();
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+                self.ensure_topmost();
+                if let Some((r, g, b)) = picked {
+                    self.plugins.colorpicker.record_rgb(r, g, b);
+                    self.active_tab = IslandTab::ControlCenter;
+                    self.qc_section = 4;
+                }
+                self.expanded = true;
+                self.hover_leave_since = None;
+                self.sync_targets();
+                self.dirty = true;
+            }
             UiAction::PluginReload => {
                 self.plugins.peripherals.request_refresh();
                 self.plugins.fixtures.request_refresh();
-                self.plugins.reload(&self.cfg.disabled_plugins);
+                self.plugins.markets.request_refresh();
+                self.plugins.reload(&self.cfg.disabled_plugins, &self.cfg.plugin_order);
                 self.dirty = true;
             }
             UiAction::PluginOpenFolder => {
@@ -1116,7 +1647,7 @@ impl AppState {
                 None
             }
         } else {
-            let mon = self.monitors[self.cfg.monitor_index.min(self.monitors.len() - 1)];
+            let mon = self.active_monitor_rect();
             providers::screenshot::capture_monitor(mon)
         };
 
@@ -1203,22 +1734,37 @@ impl AppState {
         }
 
         if in_body && self.active_tab == IslandTab::Plugins {
-            let active_match_plugin = self
+            let active_wheel = self
                 .plugins
                 .enabled_plugins()
                 .into_iter()
                 .find(|(idx, _)| *idx == self.plugins.active_index)
                 .or_else(|| self.plugins.enabled_plugins().into_iter().next())
-                .filter(|(_, p)| {
-                    p.tree
+                .and_then(|(_, p)| {
+                    if p.tree.nodes.iter().any(|n| {
+                        matches!(
+                            n,
+                            plugins::ui::PluginNode::MatchCards { .. }
+                                | plugins::ui::PluginNode::ListCards { .. }
+                        )
+                    }) {
+                        Some((p.manifest.id.clone(), if step < 0 { "prev" } else { "next" }))
+                    } else if p
+                        .tree
                         .nodes
                         .iter()
-                        .any(|n| matches!(n, plugins::ui::PluginNode::MatchCards { .. }))
-                })
-                .map(|(_, p)| p.manifest.id.clone());
+                        .any(|n| matches!(n, plugins::ui::PluginNode::AudioPanel { .. }))
+                    {
+                        Some((
+                            p.manifest.id.clone(),
+                            if step < 0 { "vol_up" } else { "vol_down" },
+                        ))
+                    } else {
+                        None
+                    }
+                });
 
-            if let Some(pid) = active_match_plugin {
-                let action = if step < 0 { "prev" } else { "next" };
+            if let Some((pid, action)) = active_wheel {
                 if self.plugins.dispatch_action(&pid, action) {
                     self.dirty = true;
                 }
@@ -1226,8 +1772,11 @@ impl AppState {
             }
         }
 
-        // Otherwise scroll through enabled menus/tabs smoothly
-        let tabs = &self.cfg.enabled_tabs;
+        // Scroll smoothly through all visible top-bar menus (including Control Center ⚙)
+        let mut tabs = self.cfg.enabled_tabs.clone();
+        if !tabs.contains(&IslandTab::ControlCenter) {
+            tabs.push(IslandTab::ControlCenter);
+        }
         if tabs.len() <= 1 {
             return;
         }
@@ -1244,9 +1793,50 @@ impl AppState {
     fn open_settings(&mut self) {
         if let Some(shwnd) = self.settings_hwnd {
             unsafe {
-                let _ = SetForegroundWindow(shwnd);
+                if IsWindow(shwnd).as_bool() {
+                    if IsIconic(shwnd).as_bool() {
+                        let _ = ShowWindow(shwnd, SW_RESTORE);
+                    } else {
+                        let _ = ShowWindow(shwnd, SW_SHOW);
+                    }
+                    let fg = GetForegroundWindow();
+                    let fg_tid = if !fg.0.is_null() {
+                        GetWindowThreadProcessId(fg, None)
+                    } else {
+                        0
+                    };
+                    let cur_tid = GetCurrentThreadId();
+                    let attached = fg_tid != 0 && fg_tid != cur_tid
+                        && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+
+                    let _ = SetWindowPos(
+                        shwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                    let _ = SetWindowPos(
+                        shwnd,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                    let _ = BringWindowToTop(shwnd);
+                    let _ = SetForegroundWindow(shwnd);
+
+                    if attached {
+                        let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                    }
+                    return;
+                }
             }
-            return;
+            self.settings_hwnd = None;
         }
         let hwnd_raw = self.hwnd.0 as isize;
         let pending = self.pending_settings.clone();
@@ -1283,7 +1873,9 @@ impl AppState {
         if self.cfg.language != old_lang {
             self.i18n = I18n::load(&self.cfg.language);
         }
-        if !self.cfg.enabled_tabs.contains(&self.active_tab) {
+        let tab_allowed = self.cfg.enabled_tabs.contains(&self.active_tab)
+            || self.active_tab == IslandTab::ControlCenter;
+        if !tab_allowed {
             let has_media = self.providers.media.lock().unwrap().has_session;
             self.active_tab = self.cfg.resolve_default_tab(has_media);
         }
@@ -1291,7 +1883,7 @@ impl AppState {
             self.reposition_to_monitor();
         }
         if data.reload_plugins {
-            self.plugins.reload(&self.cfg.disabled_plugins);
+            self.plugins.reload(&self.cfg.disabled_plugins, &self.cfg.plugin_order);
         }
         self.providers.update_media_filter(
             self.cfg.media_filter_social,
@@ -1306,6 +1898,10 @@ impl AppState {
         self.plugins.force_tick_plugin("battery-devices");
         if data.weather_city_changed {
             self.providers.update_weather_city(&self.cfg.weather_city);
+        }
+        self.docked_notch = self.cfg.display_mode == DisplayMode::TeardropNotch;
+        if !self.docked_notch {
+            self.notch_hovered = false;
         }
         self.sync_targets();
         self.dirty = true;
@@ -1349,12 +1945,69 @@ unsafe extern "system" fn island_wnd_proc(
             state.dirty = true;
             LRESULT(0)
         }
+        WM_APP_SHOW_INSTANCE => {
+            state.manually_hidden = false;
+            state.docked_notch = false;
+            state.notch_hovered = false;
+            state.ensure_topmost();
+            state.anim.theme_dark_anim.snap(if state.cfg.color_mode == config::theme::ColorMode::Dark { 1.0 } else { 0.0 });
+        {
+            let a = state.plugins.audio.snapshot();
+            state.anim.mic_mute_anim.snap(if a.mic_muted { 1.0 } else { 0.0 });
+            state.anim.vol_mute_anim.snap(if a.master_muted { 1.0 } else { 0.0 });
+        }
+        state.sync_targets();
+            state.dirty = true;
+            LRESULT(0)
+        }
+        WM_APP_PLUGINS_READY => {
+            state.plugins.force_tick_all();
+            state.dirty = true;
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            state.reposition_to_monitor();
+            state.dirty = true;
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32 / state.dpi_scale;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / state.dpi_scale;
             state.hover_pos = Some((x, y));
-            if !state.anim_active {
+            if let Some(drag) = state.dragging {
+                match drag {
+                    ActiveDrag::Volume { left, width } => {
+                        let ratio = ((x - left) / width.max(1.0)).clamp(0.0, 1.0);
+                        state
+                            .plugins
+                            .audio
+                            .send(providers::audio::AudioCommand::SetMasterVolume(ratio));
+                    }
+                    ActiveDrag::Brightness { left, width } => {
+                        let ratio = ((x - left) / width.max(1.0)).clamp(0.0, 1.0);
+                        state.quick_controls.send(
+                            providers::quick_controls::QuickControlCommand::SetBrightness(ratio),
+                        );
+                    }
+                    ActiveDrag::MediaSeek { left, width } => {
+                        let ratio = ((x - left) / width.max(1.0)).clamp(0.0, 1.0) as f64;
+                        let dur = state.providers.media.lock().unwrap().duration_secs;
+                        if dur > 0.5 {
+                            let _ = state
+                                .providers
+                                .media_tx
+                                .send(MediaCommand::SeekTo(dur * ratio));
+                        }
+                    }
+                }
                 state.dirty = true;
+            } else if !state.anim_active {
+                // Only redraw when the hovered hitbox actually changes (prevents 1000Hz gaming mouse GPU spikes!)
+                let cur_hit = state.hits.iter().rposition(|h| h.contains(x, y));
+                if cur_hit != state.last_hovered_hit {
+                    state.last_hovered_hit = cur_hit;
+                    state.dirty = true;
+                }
             }
             LRESULT(0)
         }
@@ -1364,11 +2017,23 @@ unsafe extern "system" fn island_wnd_proc(
             state.handle_click(x, y);
             LRESULT(0)
         }
+        WM_LBUTTONUP => {
+            if state.dragging.is_some() {
+                state.dragging = None;
+                let _ = ReleaseCapture();
+                state.dirty = true;
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            state.dragging = None;
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let sx = (lparam.0 & 0xFFFF) as i16 as i32;
             let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let mon = state.monitors[state.cfg.monitor_index.min(state.monitors.len() - 1)];
+            let mon = state.active_monitor_rect();
             let phys_w = (CANVAS_W_DIP * state.dpi_scale).round() as i32;
             let win_left = mon.left + ((mon.right - mon.left) - phys_w) / 2;
             let lx = (sx - win_left) as f32 / state.dpi_scale;
@@ -1393,10 +2058,20 @@ unsafe extern "system" fn island_wnd_proc(
                 CMD_TRAY_SETTINGS => state.open_settings(),
                 CMD_TRAY_TOGGLE => {
                     state.manually_hidden = !state.manually_hidden;
-                    state.sync_targets();
+                    if !state.manually_hidden {
+                        state.docked_notch = false;
+                        state.notch_hovered = false;
+                    }
+                    state.anim.theme_dark_anim.snap(if state.cfg.color_mode == config::theme::ColorMode::Dark { 1.0 } else { 0.0 });
+        {
+            let a = state.plugins.audio.snapshot();
+            state.anim.mic_mute_anim.snap(if a.mic_muted { 1.0 } else { 0.0 });
+            state.anim.vol_mute_anim.snap(if a.master_muted { 1.0 } else { 0.0 });
+        }
+        state.sync_targets();
                 }
                 CMD_TRAY_RELOAD_PLUGINS => {
-                    state.plugins.reload(&state.cfg.disabled_plugins);
+                    state.plugins.reload(&state.cfg.disabled_plugins, &state.cfg.plugin_order);
                     state.dirty = true;
                 }
                 CMD_TRAY_EXIT => {
@@ -1419,5 +2094,59 @@ unsafe extern "system" fn island_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn is_rect_covering_monitor(wrect: RECT, mon: RECT) -> bool {
+    let tol = 2;
+    wrect.left <= mon.left + tol
+        && wrect.top <= mon.top + tol
+        && wrect.right >= mon.right - tol
+        && wrect.bottom >= mon.bottom - tol
+        && (wrect.right - wrect.left) >= (mon.right - mon.left) - tol * 2
+        && (wrect.bottom - wrect.top) >= (mon.bottom - mon.top) - tol * 2
+}
+
+#[cfg(test)]
+mod occlusion_tests {
+    use super::*;
+
+    #[test]
+    fn rect_covering_monitor_handles_stretched_and_borderless_games() {
+        let mon_1080 = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let cs2_stretched_mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 960,
+        };
+        // Exact fullscreen & 1px borderless tolerance
+        assert!(is_rect_covering_monitor(mon_1080, mon_1080));
+        assert!(is_rect_covering_monitor(
+            RECT {
+                left: 1,
+                top: 0,
+                right: 1919,
+                bottom: 1080
+            },
+            mon_1080
+        ));
+        // CS2 4:3 stretched monitor after resolution switch
+        assert!(is_rect_covering_monitor(cs2_stretched_mon, cs2_stretched_mon));
+        // Normal maximized window leaving taskbar visible should NOT be treated as fullscreen
+        assert!(!is_rect_covering_monitor(
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040
+            },
+            mon_1080
+        ));
     }
 }

@@ -43,6 +43,23 @@ impl Spring {
             true
         }
     }
+
+    /// Fine-grained spring step for 0.0..=1.0 normalized UI morphs (icons, color blends).
+    pub fn step_unit(&mut self, dt: f32, stiffness: f32, damping: f32) -> bool {
+        let dt = dt.clamp(0.001, 0.033);
+        let displacement = self.value - self.target;
+        let force = -stiffness * displacement - damping * self.velocity;
+        self.velocity += force * dt;
+        self.value += self.velocity * dt;
+
+        if (self.value - self.target).abs() < 0.004 && self.velocity.abs() < 0.02 {
+            self.value = self.target;
+            self.velocity = 0.0;
+            false
+        } else {
+            true
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +125,9 @@ pub struct IslandAnimator {
     pub clock_t: f32,
     pub lyrics_scroll: Spring,
     pub lyrics_morph: Spring, // 0.0 = normal media, 1.0 = spotify lyrics
+    pub mic_mute_anim: Spring,   // 0.0 = mic active, 1.0 = mic muted
+    pub theme_dark_anim: Spring, // 0.0 = light (sun), 1.0 = dark (moon)
+    pub vol_mute_anim: Spring,   // 0.0 = sound on, 1.0 = sound muted
 }
 
 impl IslandAnimator {
@@ -132,6 +152,9 @@ impl IslandAnimator {
             clock_t: 1.0,
             lyrics_scroll: Spring::new(0.0),
             lyrics_morph: Spring::new(0.0),
+            mic_mute_anim: Spring::new(0.0),
+            theme_dark_anim: Spring::new(1.0),
+            vol_mute_anim: Spring::new(0.0),
         }
     }
 
@@ -191,14 +214,17 @@ impl IslandAnimator {
         moving |= self.height.step(scaled_dt, base_k, base_d);
         moving |= self.radius.step(scaled_dt, base_k, base_d);
         moving |= self.y_offset.step(scaled_dt, base_k, base_d);
-        moving |= self.expand.step(scaled_dt, base_k * 1.15, base_d * 1.1);
-        moving |= self.visibility.step(scaled_dt, base_k * 1.1, base_d * 1.15);
-        moving |= self.tab_anim.step(scaled_dt, base_k * 1.35, base_d * 1.25);
+        moving |= self.expand.step_unit(scaled_dt, base_k * 1.15, base_d * 1.1);
+        moving |= self.visibility.step_unit(scaled_dt, base_k * 1.1, base_d * 1.15);
+        moving |= self.tab_anim.step_unit(scaled_dt, base_k * 1.35, base_d * 1.25);
 
         // Smooth RAM bar + crisp single-step metric tickers + lyrics scroll & morph
         moving |= self.ram_pct_display.step(scaled_dt, 150.0, 24.5);
-        moving |= self.lyrics_scroll.step(scaled_dt, 175.0, 26.5);
-        moving |= self.lyrics_morph.step(scaled_dt, base_k * 1.15, base_d * 1.15);
+        moving |= self.lyrics_scroll.step_unit(scaled_dt, 175.0, 26.5);
+        moving |= self.lyrics_morph.step_unit(scaled_dt, base_k * 1.15, base_d * 1.15);
+        moving |= self.mic_mute_anim.step_unit(scaled_dt, 310.0, 22.0);
+        moving |= self.theme_dark_anim.step_unit(scaled_dt, 260.0, 21.0);
+        moving |= self.vol_mute_anim.step_unit(scaled_dt, 310.0, 22.0);
         moving |= self.cpu_ticker.step(scaled_dt);
         moving |= self.ram_ticker.step(scaled_dt);
         moving |= self.down_ticker.step(scaled_dt);

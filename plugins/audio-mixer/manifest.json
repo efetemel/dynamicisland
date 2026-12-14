@@ -1,0 +1,8 @@
+{
+  "id": "audio-mixer",
+  "name": "Ses & Mik",
+  "description": "Tek tıkla mikrofon susturma, ana ses ve çıkış cihazı geçişi",
+  "version": "1.0.0",
+  "author": "DynamicIsland",
+  "tick_ms": 1000
+}

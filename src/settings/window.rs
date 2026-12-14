@@ -10,9 +10,14 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -297,6 +302,7 @@ enum SettingAction {
     SelectWeatherCity(String),
     SetTempUnit(TempUnit),
     TogglePlugin(String),
+    MovePlugin(String, isize),
     TogglePeripheralsEnabled,
     TogglePeripheralMouse,
     TogglePeripheralHeadset,
@@ -368,10 +374,11 @@ pub struct SettingsWindowState {
     pub i18n: I18n,
     plugins: Vec<PluginEntry>,
     pub monitor_count: usize,
+    mica_active: bool,
     on_change: Box<dyn Fn(SettingsCallbackData)>,
 }
 
-fn sync_titlebar_theme(hwnd: HWND, mode: ColorMode) {
+fn sync_titlebar_theme(hwnd: HWND, mode: ColorMode) -> bool {
     let dark = BOOL(if mode == ColorMode::Dark { 1 } else { 0 });
     unsafe {
         let _ = DwmSetWindowAttribute(
@@ -380,6 +387,28 @@ fn sync_titlebar_theme(hwnd: HWND, mode: ColorMode) {
             &dark as *const BOOL as *const _,
             std::mem::size_of::<BOOL>() as u32,
         );
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        let backdrop = DWMSBT_MAINWINDOW;
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const _ as *const _,
+            std::mem::size_of_val(&backdrop) as u32,
+        )
+        .is_ok()
     }
 }
 
@@ -405,8 +434,8 @@ pub fn open_settings_window(
         let i18n = I18n::load(&cfg.language);
         let title = HSTRING::from(i18n.t("settings_title"));
 
-        let win_w = 820;
-        let win_h = 580;
+        let win_w = 920;
+        let win_h = 640;
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
         let screen_h = GetSystemMetrics(SM_CYSCREEN);
         let pos_x = ((screen_w - win_w) / 2).max(0);
@@ -428,7 +457,7 @@ pub fn open_settings_window(
         )
         .ok()?;
 
-        sync_titlebar_theme(hwnd, cfg.color_mode);
+        let mica_active = sync_titlebar_theme(hwnd, cfg.color_mode);
 
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
@@ -494,6 +523,7 @@ pub fn open_settings_window(
             i18n,
             plugins: plugin_entries,
             monitor_count: monitor_count.max(1),
+            mica_active,
             on_change,
         });
 
@@ -526,95 +556,165 @@ impl SettingsWindowState {
         self.scroll_y = self.scroll_y.clamp(0.0, max_s);
     }
 
+    fn fluent_palette(&self) -> (ThemePalette, Color, Color) {
+        let base = self.cfg.palette();
+        let accent = base.accent;
+        let accent_text = base.accent_text;
+        if self.cfg.color_mode == ColorMode::Dark {
+            // Official WinUI 3 / Fluent 2 Dark Tokens
+            let p = ThemePalette {
+                background: Color::from_rgba(32, 32, 32, 0.92),        // Control / fallback base
+                surface: Color::from_rgba(255, 255, 255, 0.051),       // CardBackgroundFillColorDefault
+                surface_hover: Color::from_rgba(255, 255, 255, 0.084), // ControlFillColorSecondary
+                border: Color::from_rgba(255, 255, 255, 0.072),        // CardStrokeColorDefault
+                text_primary: Color::from_rgb(255, 255, 255),          // TextFillColorPrimary
+                text_secondary: Color::from_rgba(255, 255, 255, 0.72), // TextFillColorSecondary
+                accent,
+                accent_text,
+                success: Color::from_rgb(108, 203, 95),                // SystemFillColorSuccess
+                warning: Color::from_rgb(252, 225, 0),
+                danger: Color::from_rgb(255, 153, 164),
+                chart_down: base.chart_down,
+                chart_up: base.chart_up,
+            };
+            let fallback_bg = Color::from_rgb(32, 32, 32);             // #202020 Win10 fallback
+            let layer_bg = Color::from_rgba(58, 58, 58, 0.30);         // LayerFillColorDefault
+            (p, fallback_bg, layer_bg)
+        } else {
+            // Official WinUI 3 / Fluent 2 Light Tokens
+            let p = ThemePalette {
+                background: Color::from_rgba(249, 249, 249, 0.95),
+                surface: Color::from_rgba(255, 255, 255, 0.72),        // CardBackgroundFillColorDefault
+                surface_hover: Color::from_rgba(0, 0, 0, 0.045),       // SubtleFillColorSecondary
+                border: Color::from_rgba(0, 0, 0, 0.078),              // CardStrokeColorDefault
+                text_primary: Color::from_rgba(0, 0, 0, 0.895),        // TextFillColorPrimary
+                text_secondary: Color::from_rgba(0, 0, 0, 0.606),      // TextFillColorSecondary
+                accent,
+                accent_text,
+                success: Color::from_rgb(15, 123, 15),
+                warning: Color::from_rgb(157, 93, 0),
+                danger: Color::from_rgb(196, 43, 28),
+                chart_down: base.chart_down,
+                chart_up: base.chart_up,
+            };
+            let fallback_bg = Color::from_rgb(243, 243, 243);
+            let layer_bg = Color::from_rgba(255, 255, 255, 0.52);      // LayerFillColorDefault
+            (p, fallback_bg, layer_bg)
+        }
+    }
+
     fn render(&mut self) {
         self.hits.clear();
         let i18n = self.i18n.clone();
-        let palette = self.cfg.palette();
-        let bg = palette.background.with_alpha(1.0);
+        let island_preview_palette = self.cfg.palette();
+        let (palette, fallback_bg, layer_bg) = self.fluent_palette();
+        let bg = palette.background;
         let surf = palette.surface;
         let fg = palette.text_primary;
         let dim = palette.text_secondary;
         let accent = palette.accent;
         let border = palette.border;
 
-        let side_w = 196.0;
-        let header_h = 56.0;
-        let footer_h = 34.0;
+        let side_w = 236.0;
+        let content_top_pad = 6.0;
+        let header_h = 62.0;
+        let footer_h = 30.0;
         let clip_r = rect(
             side_w + 1.0,
             header_h + 1.0,
-            (self.width - side_w - 1.0).max(100.0),
+            (self.width - side_w - 2.0).max(100.0),
             (self.height - header_h - footer_h - 2.0).max(60.0),
         );
         self.content_clip = clip_r;
 
         self.renderer.begin_draw();
-        self.renderer
-            .fill_rounded_rect(rect(0.0, 0.0, self.width, self.height), 0.0, bg);
+        // When Windows 11 Mica is active, keep canvas clear so real Mica shines through!
+        if !self.mica_active {
+            self.renderer
+                .fill_rounded_rect(rect(0.0, 0.0, self.width, self.height), 0.0, fallback_bg);
+        }
 
-        // Sidebar
+        // WinUI 3 NavigationViewContentGrid (rounded top-left layered surface)
+        let content_grid = rect(
+            side_w,
+            content_top_pad,
+            self.width - side_w + 8.0,
+            self.height - content_top_pad + 8.0,
+        );
+        self.renderer.fill_rounded_rect(content_grid, 8.0, layer_bg);
         self.renderer
-            .fill_rounded_rect(rect(0.0, 0.0, side_w, self.height), 0.0, surf);
-        self.renderer
-            .draw_line(side_w, 0.0, side_w, self.height, 1.0, border);
+            .stroke_rounded_rect(content_grid, 8.0, 1.0, border);
 
+        // WinUI 3 NavigationView Left Pane (transparent over live Mica)
         self.renderer.draw_text(
             i18n.t("app_name"),
-            rect(18.0, 16.0, side_w - 36.0, 24.0),
-            TextStyle::Subtitle,
+            rect(18.0, 14.0, side_w - 36.0, 22.0),
+            TextStyle::BodyMedium,
             fg,
             TextAlign::Left,
             true,
         );
         self.renderer.draw_text(
             "v0.2",
-            rect(18.0, 36.0, side_w - 36.0, 14.0),
+            rect(18.0, 34.0, side_w - 36.0, 14.0),
             TextStyle::Micro,
             dim,
             TextAlign::Left,
             true,
         );
 
-        for (i, cat) in SettingsCategory::ALL.iter().enumerate() {
-            let cy = 66.0 + i as f32 * 36.0;
-            let cr = rect(10.0, cy, side_w - 20.0, 32.0);
+        let top_cats = [
+            SettingsCategory::General,
+            SettingsCategory::Appearance,
+            SettingsCategory::Animation,
+            SettingsCategory::Position,
+            SettingsCategory::Modules,
+            SettingsCategory::Weather,
+            SettingsCategory::Plugins,
+        ];
+        for (i, cat) in top_cats.iter().enumerate() {
+            let cy = 60.0 + i as f32 * 40.0;
+            let cr = rect(8.0, cy, side_w - 16.0, 36.0);
             let active = *cat == self.category;
             let hovered = is_hov(self.hover_pos, cr);
-            if active {
-                self.renderer
-                    .fill_rounded_rect(cr, 8.0, palette.surface_hover);
-                // Crisp 3px left accent indicator
+            if active || hovered {
                 self.renderer.fill_rounded_rect(
-                    rect(cr.left + 3.0, cr.top + 7.0, 3.0, 18.0),
+                    cr,
+                    4.0,
+                    if active {
+                        palette.surface_hover
+                    } else {
+                        palette.surface_hover.with_alpha(palette.surface_hover.a * 0.65)
+                    },
+                );
+            }
+            if active {
+                // Official WinUI 3 NavigationViewItemIndicator (3x16 vertical accent pill)
+                self.renderer.fill_rounded_rect(
+                    rect(cr.left, cr.top + 10.0, 3.0, 16.0),
                     1.5,
                     accent,
                 );
-            } else if hovered {
-                self.renderer
-                    .fill_rounded_rect(cr, 8.0, palette.surface_hover.with_alpha(0.55));
             }
-            let cat_col = if active || hovered { fg } else { dim };
+            let icon_col = if active { accent } else { fg };
+            let text_col = if active || hovered { fg } else { dim };
             let icon_cx = cr.left + 20.0;
-            let icon_cy = cr.top + 16.0;
+            let icon_cy = cr.top + 18.0;
             match cat {
-                SettingsCategory::General => icons::draw_sliders_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
-                SettingsCategory::Appearance => icons::draw_palette_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
-                SettingsCategory::Animation => icons::draw_spark_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
-                SettingsCategory::Position => icons::draw_monitor_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
-                SettingsCategory::Modules => icons::draw_grid_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
-                SettingsCategory::Weather => icons::draw_sun_small_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
-                SettingsCategory::Plugins => icons::draw_cube_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
-                SettingsCategory::About => icons::draw_info_icon(&self.renderer, icon_cx, icon_cy, 13.0, cat_col),
+                SettingsCategory::General => icons::draw_sliders_icon(&self.renderer, icon_cx, icon_cy, 14.0, icon_col),
+                SettingsCategory::Appearance => icons::draw_palette_icon(&self.renderer, icon_cx, icon_cy, 14.0, icon_col),
+                SettingsCategory::Animation => icons::draw_spark_icon(&self.renderer, icon_cx, icon_cy, 14.0, icon_col),
+                SettingsCategory::Position => icons::draw_monitor_icon(&self.renderer, icon_cx, icon_cy, 14.0, icon_col),
+                SettingsCategory::Modules => icons::draw_grid_icon(&self.renderer, icon_cx, icon_cy, 14.0, icon_col),
+                SettingsCategory::Weather => icons::draw_sun_small_icon(&self.renderer, icon_cx, icon_cy, 14.0, icon_col),
+                SettingsCategory::Plugins => icons::draw_cube_icon(&self.renderer, icon_cx, icon_cy, 14.0, icon_col),
+                SettingsCategory::About => icons::draw_info_icon(&self.renderer, icon_cx, icon_cy, 14.0, icon_col),
             }
             self.renderer.draw_text(
                 i18n.t(cat.i18n_key()),
-                rect(cr.left + 34.0, cr.top, cr.right - cr.left - 42.0, 32.0),
-                if active {
-                    TextStyle::BodyMedium
-                } else {
-                    TextStyle::Body
-                },
-                cat_col,
+                rect(cr.left + 38.0, cr.top, cr.right - cr.left - 44.0, 36.0),
+                if active { TextStyle::BodyMedium } else { TextStyle::Body },
+                text_col,
                 TextAlign::Left,
                 true,
             );
@@ -625,28 +725,89 @@ impl SettingsWindowState {
             });
         }
 
-        // Sidebar bottom shortcut: open config.toml
-        let cfg_btn = rect(12.0, self.height - 40.0, side_w - 24.0, 28.0);
-        self.draw_button(cfg_btn, i18n.t("btn_open_config"), false, false, &palette);
+        // WinUI 3 Footer Navigation Items (pinned at bottom of NavigationView)
+        let sep_y = self.height - 92.0;
+        self.renderer
+            .draw_line(14.0, sep_y, side_w - 14.0, sep_y, 1.0, border);
+
+        // Pinned "About" nav item
+        let about_r = rect(8.0, sep_y + 8.0, side_w - 16.0, 36.0);
+        let about_act = self.category == SettingsCategory::About;
+        let about_hov = is_hov(self.hover_pos, about_r);
+        if about_act || about_hov {
+            self.renderer.fill_rounded_rect(
+                about_r,
+                4.0,
+                if about_act {
+                    palette.surface_hover
+                } else {
+                    palette.surface_hover.with_alpha(palette.surface_hover.a * 0.65)
+                },
+            );
+        }
+        if about_act {
+            self.renderer.fill_rounded_rect(
+                rect(about_r.left, about_r.top + 10.0, 3.0, 16.0),
+                1.5,
+                accent,
+            );
+        }
+        icons::draw_info_icon(
+            &self.renderer,
+            about_r.left + 20.0,
+            about_r.top + 18.0,
+            14.0,
+            if about_act { accent } else { fg },
+        );
+        self.renderer.draw_text(
+            i18n.t(SettingsCategory::About.i18n_key()),
+            rect(about_r.left + 38.0, about_r.top, about_r.right - about_r.left - 44.0, 36.0),
+            if about_act { TextStyle::BodyMedium } else { TextStyle::Body },
+            if about_act || about_hov { fg } else { dim },
+            TextAlign::Left,
+            true,
+        );
         self.hits.push(HitItem {
-            rect: cfg_btn,
+            rect: about_r,
+            action: SettingAction::SelectCategory(SettingsCategory::About),
+            in_content: false,
+        });
+
+        // Pinned config.toml utility item
+        let cfg_r = rect(8.0, about_r.bottom + 4.0, side_w - 16.0, 34.0);
+        let cfg_hov = is_hov(self.hover_pos, cfg_r);
+        if cfg_hov {
+            self.renderer.fill_rounded_rect(
+                cfg_r,
+                4.0,
+                palette.surface_hover.with_alpha(palette.surface_hover.a * 0.65),
+            );
+        }
+        self.renderer.draw_text(
+            i18n.t("btn_open_config"),
+            rect(cfg_r.left + 16.0, cfg_r.top, cfg_r.right - cfg_r.left - 24.0, 34.0),
+            TextStyle::Caption,
+            if cfg_hov { fg } else { dim },
+            TextAlign::Left,
+            true,
+        );
+        self.hits.push(HitItem {
+            rect: cfg_r,
             action: SettingAction::OpenConfigFile,
             in_content: false,
         });
 
-        // Header bar
-        let cx = side_w + 26.0;
-        let cw = (self.width - side_w - 52.0).max(260.0);
+        // WinUI 3 Page Title (floating cleanly on the layered content grid, no underline)
+        let cx = side_w + 30.0;
+        let cw = (self.width - side_w - 60.0).max(260.0);
         self.renderer.draw_text(
             i18n.t(self.category.i18n_key()),
-            rect(cx, 14.0, cw, 28.0),
+            rect(cx, 20.0, cw, 32.0),
             TextStyle::Title,
             fg,
             TextAlign::Left,
             true,
         );
-        self.renderer
-            .draw_line(side_w, header_h, self.width, header_h, 1.0, border);
 
         // Scrollable content area
         self.renderer.push_rect_clip(clip_r);
@@ -656,7 +817,7 @@ impl SettingsWindowState {
         match self.category {
             SettingsCategory::General => {
                 y = self.draw_section_header(cx, y, i18n.t("sec_identity"), dim);
-                self.draw_text_input_row(
+                y = self.draw_text_input_row(
                     cx,
                     y,
                     cw,
@@ -667,14 +828,13 @@ impl SettingsWindowState {
                     None,
                     &palette,
                 );
-                y += 44.0;
 
                 let greet_opts = [
                     (i18n.t("greeting_mode_simple"), GreetingMode::Simple),
                     (i18n.t("greeting_mode_time"), GreetingMode::TimeOfDay),
                     (i18n.t("greeting_mode_custom"), GreetingMode::CustomOnly),
                 ];
-                self.draw_segmented_row(
+                y = self.draw_segmented_row(
                     cx,
                     y,
                     cw,
@@ -684,10 +844,9 @@ impl SettingsWindowState {
                     SettingAction::SetGreetingMode,
                     &palette,
                 );
-                y += 44.0;
 
                 if self.cfg.greeting_mode == GreetingMode::CustomOnly {
-                    self.draw_text_input_row(
+                    y = self.draw_text_input_row(
                         cx,
                         y,
                         cw,
@@ -698,12 +857,11 @@ impl SettingsWindowState {
                         None,
                         &palette,
                     );
-                    y += 44.0;
                 }
 
                 let lang_opts = [("Türkçe", "tr"), ("English", "en")];
                 let cur_lang = self.cfg.language.clone();
-                self.draw_segmented_row(
+                y = self.draw_segmented_row(
                     cx,
                     y,
                     cw,
@@ -713,10 +871,10 @@ impl SettingsWindowState {
                     |code| SettingAction::SetLanguage(code.to_string()),
                     &palette,
                 );
-                y += 52.0;
 
+                y += 14.0;
                 y = self.draw_section_header(cx, y, i18n.t("sec_system"), dim);
-                self.draw_toggle_row(
+                y = self.draw_toggle_row(
                     cx,
                     y,
                     cw,
@@ -726,35 +884,36 @@ impl SettingsWindowState {
                     SettingAction::ToggleAutostart,
                     &palette,
                 );
-                y += 46.0;
 
                 let reset_lbl = if self.reset_armed {
                     i18n.t("btn_reset_confirm")
                 } else {
                     i18n.t("btn_reset_defaults")
                 };
-                let reset_r = rect(cx, y, 210.0, 32.0);
-                self.draw_button(reset_r, reset_lbl, self.reset_armed, self.reset_armed, &palette);
-                self.hits.push(HitItem {
-                    rect: reset_r,
-                    action: SettingAction::ResetDefaults,
-                    in_content: true,
-                });
-                y += 44.0;
+                y = self.draw_action_card_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("btn_reset_defaults"),
+                    reset_lbl,
+                    self.reset_armed,
+                    SettingAction::ResetDefaults,
+                    &palette,
+                );
             }
 
             SettingsCategory::Appearance => {
                 // Live Pill Preview
                 y = self.draw_section_header(cx, y, i18n.t("lbl_preview"), dim);
-                self.draw_live_preview(cx, y, cw, &palette, &i18n);
-                y += 88.0;
+                self.draw_live_preview(cx, y, cw, &island_preview_palette, &i18n);
+                y += 90.0;
 
                 y = self.draw_section_header(cx, y, i18n.t("sec_theme"), dim);
                 let modes = [
                     (i18n.t("mode_dark"), ColorMode::Dark),
                     (i18n.t("mode_light"), ColorMode::Light),
                 ];
-                self.draw_segmented_row(
+                y = self.draw_segmented_row(
                     cx,
                     y,
                     cw,
@@ -764,54 +923,60 @@ impl SettingsWindowState {
                     SettingAction::SetColorMode,
                     &palette,
                 );
-                y += 44.0;
 
-                // 4 Theme Preset cards with palette dots
-                self.draw_label(cx, y + 2.0, i18n.t("lbl_theme_preset"), dim);
-                let grid_x = cx + 180.0;
-                let card_w = ((cw - 180.0 - 10.0) * 0.5).max(120.0);
+                // Theme Preset Fluent Card
+                let preset_rows = (ThemePreset::ALL.len() + 1) / 2;
+                let preset_card_h = 22.0 + preset_rows as f32 * 36.0;
+                let preset_card = rect(cx, y, cw, preset_card_h);
+                self.renderer.fill_rounded_rect(preset_card, 6.0, surf);
+                self.renderer.stroke_rounded_rect(preset_card, 6.0, 1.0, border);
+                self.renderer.draw_text(
+                    i18n.t("lbl_theme_preset"),
+                    rect(cx + 16.0, y + 12.0, 160.0, 26.0),
+                    TextStyle::Body,
+                    fg,
+                    TextAlign::Left,
+                    true,
+                );
+                let grid_x = cx + 190.0;
+                let card_w = ((cw - 206.0 - 8.0) * 0.5).max(120.0);
                 for (i, preset) in ThemePreset::ALL.iter().enumerate() {
                     let col = i % 2;
                     let row = i / 2;
                     let br = rect(
-                        grid_x + col as f32 * (card_w + 10.0),
-                        y + row as f32 * 38.0,
+                        grid_x + col as f32 * (card_w + 8.0),
+                        y + 12.0 + row as f32 * 36.0,
                         card_w,
-                        32.0,
+                        30.0,
                     );
                     let active = self.cfg.theme_preset == *preset;
                     let hovered = is_hov_in_clip(self.hover_pos, br, clip_r);
-                    let card_bg = if active {
+                    let card_bg = if active || hovered {
                         palette.surface_hover
-                    } else if hovered {
-                        palette.surface_hover.with_alpha(0.6)
                     } else {
-                        surf
+                        bg
                     };
-                    self.renderer.fill_rounded_rect(br, 8.0, card_bg);
+                    self.renderer.fill_rounded_rect(br, 5.0, card_bg);
                     self.renderer.stroke_rounded_rect(
                         br,
-                        8.0,
-                        if active { 1.4 } else { 1.0 },
+                        5.0,
+                        if active { 1.3 } else { 1.0 },
                         if active { accent } else { border },
                     );
 
-                    // 3 tiny palette swatch dots
                     let sample = ThemePalette::resolve(
                         *preset,
                         self.cfg.color_mode,
                         1.0,
                         &Default::default(),
                     );
-                    let dot_y = br.top + 16.0;
-                    self.renderer.fill_circle(br.left + 14.0, dot_y, 4.5, sample.background);
-                    self.renderer.stroke_circle(br.left + 14.0, dot_y, 4.5, 0.8, border);
-                    self.renderer.fill_circle(br.left + 25.0, dot_y, 4.5, sample.accent);
+                    let dot_y = br.top + 15.0;
+                    self.renderer.fill_circle(br.left + 15.0, dot_y, 4.5, sample.accent);
 
                     self.renderer.draw_text(
                         i18n.t(preset.i18n_key()),
-                        rect(br.left + 36.0, br.top, card_w - 42.0, 32.0),
-                        TextStyle::Caption,
+                        rect(br.left + 28.0, br.top, card_w - 34.0, 30.0),
+                        if active { TextStyle::BodyMedium } else { TextStyle::Caption },
                         fg,
                         TextAlign::Left,
                         true,
@@ -822,12 +987,24 @@ impl SettingsWindowState {
                         in_content: true,
                     });
                 }
-                let preset_rows = (ThemePreset::ALL.len() + 1) / 2;
-                y += preset_rows as f32 * 38.0 + 8.0;
+                y += preset_card_h + 6.0;
 
-                // Accent Swatches
-                self.draw_label(cx, y, i18n.t("lbl_custom_accent"), dim);
-                let reset_r = rect(grid_x, y + 2.0, 50.0, 26.0);
+                // Accent Swatches + Custom Hex + Optional HSV Picker inside one unified Fluent card
+                let accent_card_h = if self.color_picker_open { 262.0 } else { 104.0 };
+                let accent_card = rect(cx, y, cw, accent_card_h);
+                self.renderer.fill_rounded_rect(accent_card, 6.0, surf);
+                self.renderer.stroke_rounded_rect(accent_card, 6.0, 1.0, border);
+
+                // Row 1: Swatches
+                self.renderer.draw_text(
+                    i18n.t("lbl_custom_accent"),
+                    rect(cx + 16.0, y, 168.0, 52.0),
+                    TextStyle::Body,
+                    fg,
+                    TextAlign::Left,
+                    true,
+                );
+                let reset_r = rect(grid_x, y + 13.0, 50.0, 26.0);
                 self.draw_button(
                     reset_r,
                     "Auto",
@@ -842,7 +1019,7 @@ impl SettingsWindowState {
                 });
                 for (i, hex) in ACCENT_SWATCHES.iter().enumerate() {
                     let sx = grid_x + 58.0 + i as f32 * 28.0;
-                    let sr = rect(sx, y + 4.0, 22.0, 22.0);
+                    let sr = rect(sx, y + 15.0, 22.0, 22.0);
                     if let Some(c) = Color::from_hex(hex) {
                         self.renderer.fill_rounded_rect(sr, 11.0, c);
                         if self.cfg.custom_colors.accent.as_deref() == Some(*hex) {
@@ -855,13 +1032,24 @@ impl SettingsWindowState {
                         });
                     }
                 }
-                y += 40.0;
 
-                // Custom Hex Accent Input + Native Color Picker button
+                // Hairline divider between Row 1 and Row 2
+                let div1_y = y + 52.0;
+                self.renderer
+                    .draw_line(accent_card.left, div1_y, accent_card.right, div1_y, 1.0, border);
+
+                // Row 2: Custom Hex + Color Picker button
                 let hex_preview = Color::from_hex(&self.accent_hex_buf).or(Some(accent));
-                let pick_w = 74.0;
-                self.draw_label(cx, y, i18n.t("lbl_custom_accent_hex"), dim);
-                let hex_ir = rect(cx + 180.0, y, (cw - 180.0 - pick_w - 8.0).max(110.0), 32.0);
+                let pick_w = 78.0;
+                self.renderer.draw_text(
+                    i18n.t("lbl_custom_accent_hex"),
+                    rect(cx + 16.0, div1_y, 168.0, 52.0),
+                    TextStyle::Body,
+                    fg,
+                    TextAlign::Left,
+                    true,
+                );
+                let hex_ir = rect(grid_x, div1_y + 11.0, (cw - 206.0 - pick_w - 8.0).max(110.0), 30.0);
                 self.draw_text_box(
                     hex_ir,
                     &self.accent_hex_buf.clone(),
@@ -875,21 +1063,20 @@ impl SettingsWindowState {
                     in_content: true,
                 });
 
-                let pick_r = rect(hex_ir.right + 8.0, y, pick_w, 32.0);
+                let pick_r = rect(hex_ir.right + 8.0, div1_y + 11.0, pick_w, 30.0);
                 self.draw_button(pick_r, "", self.color_picker_open, false, &palette);
-                let pick_fg = if self.color_picker_open { palette.accent_text } else { fg };
                 icons::draw_palette_icon(
                     &self.renderer,
                     pick_r.left + 16.0,
-                    pick_r.top + 16.0,
+                    pick_r.top + 15.0,
                     12.0,
-                    pick_fg,
+                    if self.color_picker_open { accent } else { fg },
                 );
                 self.renderer.draw_text(
                     i18n.t("btn_pick_color"),
-                    rect(pick_r.left + 26.0, pick_r.top, pick_w - 30.0, 32.0),
+                    rect(pick_r.left + 26.0, pick_r.top, pick_w - 30.0, 30.0),
                     TextStyle::Caption,
-                    pick_fg,
+                    fg,
                     TextAlign::Center,
                     true,
                 );
@@ -898,63 +1085,54 @@ impl SettingsWindowState {
                     action: SettingAction::ToggleColorPicker,
                     in_content: true,
                 });
-                y += 42.0;
 
-                // Inline zero-overhead Custom Direct2D HSV Color Picker
+                // Inline Custom Direct2D HSV Color Picker
                 if self.color_picker_open {
                     if (self.cached_sv_hue - self.picker_h).abs() > 0.4 {
                         self.cached_sv_hue = self.picker_h;
                         self.sv_bmp = build_sv_bitmap(&self.renderer, self.picker_h);
                     }
-                    let panel_x = cx + 180.0;
-                    let panel_w = (cw - 180.0).max(200.0);
-                    let panel_r = rect(panel_x, y, panel_w, 146.0);
-                    self.renderer.fill_rounded_rect(panel_r, 10.0, surf);
-                    self.renderer.stroke_rounded_rect(panel_r, 10.0, 1.0, border);
+                    let div2_y = div1_y + 52.0;
+                    self.renderer
+                        .draw_line(accent_card.left, div2_y, accent_card.right, div2_y, 1.0, border);
+                    let panel_x = cx + 16.0;
+                    let panel_w = cw - 32.0;
 
-                    let sv_r = rect(panel_x + 10.0, y + 10.0, panel_w - 20.0, 102.0);
+                    let sv_r = rect(panel_x, div2_y + 10.0, panel_w, 102.0);
                     if let Some(bmp) = &self.sv_bmp {
-                        self.renderer.draw_bitmap_rounded(bmp, sv_r, 7.0);
+                        self.renderer.draw_bitmap_rounded(bmp, sv_r, 6.0);
                     }
-                    self.renderer.stroke_rounded_rect(sv_r, 7.0, 1.0, border);
+                    self.renderer.stroke_rounded_rect(sv_r, 6.0, 1.0, border);
 
-                    // SV cursor loupe
                     let sx = sv_r.left + self.picker_s.clamp(0.0, 1.0) * (sv_r.right - sv_r.left);
                     let sy = sv_r.top + (1.0 - self.picker_v.clamp(0.0, 1.0)) * (sv_r.bottom - sv_r.top);
                     let (pr, pg, pb) = hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
                     self.renderer.fill_circle(sx, sy, 6.5, Color::from_rgb(pr, pg, pb));
                     self.renderer.stroke_circle(sx, sy, 6.5, 2.0, Color::from_rgb(255, 255, 255));
                     self.renderer.stroke_circle(sx, sy, 7.8, 1.0, Color::from_rgba(0, 0, 0, 0.55));
-
                     self.hits.push(HitItem {
                         rect: sv_r,
                         action: SettingAction::ColorSvDrag { rect: sv_r },
                         in_content: true,
                     });
 
-                    // Hue rainbow bar
-                    let hue_r = rect(panel_x + 10.0, sv_r.bottom + 10.0, panel_w - 20.0, 14.0);
+                    let hue_r = rect(panel_x, sv_r.bottom + 10.0, panel_w, 14.0);
                     if let Some(bmp) = &self.hue_bmp {
                         self.renderer.draw_bitmap_rounded(bmp, hue_r, 7.0);
                     }
                     self.renderer.stroke_rounded_rect(hue_r, 7.0, 1.0, border);
-
                     let hx = hue_r.left + (self.picker_h / 360.0).clamp(0.0, 1.0) * (hue_r.right - hue_r.left);
                     let hy = hue_r.top + 7.0;
                     let (hr, hg, hb) = hsv_to_rgb(self.picker_h, 1.0, 1.0);
                     self.renderer.fill_circle(hx, hy, 7.5, Color::from_rgb(hr, hg, hb));
                     self.renderer.stroke_circle(hx, hy, 7.5, 2.0, Color::from_rgb(255, 255, 255));
-
                     self.hits.push(HitItem {
                         rect: rect(hue_r.left - 4.0, hue_r.top - 4.0, (hue_r.right - hue_r.left) + 8.0, 22.0),
                         action: SettingAction::ColorHueDrag { rect: hue_r },
                         in_content: true,
                     });
-
-                    y += 156.0;
-                } else {
-                    y += 8.0;
                 }
+                y += accent_card_h + 20.0;
 
                 // Geometry & Dimensions Sliders
                 y = self.draw_section_header(cx, y, i18n.t("sec_geometry"), dim);
@@ -1010,39 +1188,29 @@ impl SettingsWindowState {
 
             SettingsCategory::Animation => {
                 y = self.draw_section_header(cx, y, i18n.t("sec_motion"), dim);
-                self.draw_label(cx, y + 2.0, i18n.t("lbl_anim_profile"), dim);
-                let grid_x = cx + 180.0;
-                let card_w = ((cw - 180.0 - 10.0) * 0.5).max(120.0);
-                for (i, prof) in AnimationProfile::ALL.iter().enumerate() {
-                    let col = i % 2;
-                    let row = i / 2;
-                    let br = rect(
-                        grid_x + col as f32 * (card_w + 10.0),
-                        y + row as f32 * 36.0,
-                        card_w,
-                        30.0,
-                    );
-                    self.draw_button(
-                        br,
-                        i18n.t(prof.i18n_key()),
-                        self.cfg.animation_profile == *prof,
-                        false,
-                        &palette,
-                    );
-                    self.hits.push(HitItem {
-                        rect: br,
-                        action: SettingAction::SetAnimProfile(*prof),
-                        in_content: true,
-                    });
-                }
-                y += 84.0;
+                let prof_opts = [
+                    ("Yay", AnimationProfile::Spring),
+                    ("Akıcı", AnimationProfile::Smooth),
+                    ("Keskin", AnimationProfile::Snappy),
+                    ("Anlık", AnimationProfile::Minimal),
+                ];
+                y = self.draw_segmented_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("lbl_anim_profile"),
+                    &prof_opts,
+                    self.cfg.animation_profile,
+                    SettingAction::SetAnimProfile,
+                    &palette,
+                );
 
                 let trans_opts = [
                     (i18n.t("trans_slide"), TabTransition::Slide),
                     (i18n.t("trans_fade"), TabTransition::Fade),
                     (i18n.t("trans_scale"), TabTransition::Scale),
                 ];
-                self.draw_segmented_row(
+                y = self.draw_segmented_row(
                     cx,
                     y,
                     cw,
@@ -1052,7 +1220,6 @@ impl SettingsWindowState {
                     SettingAction::SetTabTransition,
                     &palette,
                 );
-                y += 46.0;
 
                 y = self.draw_slider_row(
                     cx, y, cw, i18n.t("lbl_anim_speed"),
@@ -1060,9 +1227,8 @@ impl SettingsWindowState {
                     (self.cfg.animation_speed - 0.45) / 1.75,
                     SliderKind::AnimSpeed, &palette,
                 );
-                y += 12.0;
 
-                self.draw_toggle_row(
+                y = self.draw_toggle_row(
                     cx,
                     y,
                     cw,
@@ -1072,7 +1238,6 @@ impl SettingsWindowState {
                     SettingAction::ToggleSmoothMetrics,
                     &palette,
                 );
-                y += 48.0;
             }
 
             SettingsCategory::Position => {
@@ -1080,8 +1245,9 @@ impl SettingsWindowState {
                 let disp_opts = [
                     (i18n.t("display_always_pill"), DisplayMode::AlwaysPill),
                     (i18n.t("display_auto_hide"), DisplayMode::AutoHide),
+                    (i18n.t("display_teardrop_notch"), DisplayMode::TeardropNotch),
                 ];
-                self.draw_segmented_row(
+                y = self.draw_segmented_row(
                     cx,
                     y,
                     cw,
@@ -1091,23 +1257,18 @@ impl SettingsWindowState {
                     SettingAction::SetDisplayMode,
                     &palette,
                 );
-                y += 44.0;
 
-                self.draw_label(cx, y, i18n.t("lbl_monitor"), dim);
-                let mon_r = rect(cx + 180.0, y, 160.0, 30.0);
-                self.draw_button(
-                    mon_r,
-                    &format!("#{} / {}", self.cfg.monitor_index + 1, self.monitor_count),
+                let mon_lbl = format!("#{} / {}", self.cfg.monitor_index + 1, self.monitor_count);
+                y = self.draw_action_card_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("lbl_monitor"),
+                    &mon_lbl,
                     false,
-                    false,
+                    SettingAction::CycleMonitor,
                     &palette,
                 );
-                self.hits.push(HitItem {
-                    rect: mon_r,
-                    action: SettingAction::CycleMonitor,
-                    in_content: true,
-                });
-                y += 44.0;
 
                 y = self.draw_slider_row(
                     cx, y, cw, i18n.t("lbl_top_offset"),
@@ -1127,8 +1288,8 @@ impl SettingsWindowState {
                     (self.cfg.hover_trigger_width - 120.0) / 440.0,
                     SliderKind::HoverTriggerWidth, &palette,
                 );
-                y += 8.0;
 
+                y += 14.0;
                 y = self.draw_section_header(cx, y, i18n.t("sec_timing"), dim);
                 y = self.draw_slider_row(
                     cx, y, cw, i18n.t("lbl_hover_delay"),
@@ -1148,47 +1309,41 @@ impl SettingsWindowState {
                     (self.cfg.notif_peek_duration_secs as f32 - 2.0) / 10.0,
                     SliderKind::NotifPeekDuration, &palette,
                 );
-                y += 8.0;
 
+                y += 14.0;
                 y = self.draw_section_header(cx, y, i18n.t("sec_visibility"), dim);
-                self.draw_toggle_row(
+                y = self.draw_toggle_row(
                     cx, y, cw, i18n.t("lbl_hide_fullscreen"), None,
                     self.cfg.hide_in_fullscreen, SettingAction::ToggleHideFullscreen, &palette,
                 );
-                y += 38.0;
-                self.draw_toggle_row(
+                y = self.draw_toggle_row(
                     cx, y, cw, i18n.t("lbl_hide_maximized"), None,
                     self.cfg.hide_when_maximized, SettingAction::ToggleHideMaximized, &palette,
                 );
-                y += 38.0;
-                self.draw_toggle_row(
+                y = self.draw_toggle_row(
                     cx, y, cw, i18n.t("lbl_show_seconds"), None,
                     self.cfg.show_seconds, SettingAction::ToggleShowSeconds, &palette,
                 );
-                y += 38.0;
-                self.draw_toggle_row(
+                y = self.draw_toggle_row(
                     cx, y, cw, i18n.t("lbl_system_in_pill"), None,
                     self.cfg.show_system_in_pill, SettingAction::ToggleSystemInPill, &palette,
                 );
-                y += 42.0;
-                self.draw_toggle_row(
+                y = self.draw_toggle_row(
                     cx, y, cw, i18n.t("lbl_media_filter_social"),
                     Some(i18n.t("lbl_media_filter_social_hint")),
                     self.cfg.media_filter_social, SettingAction::ToggleMediaFilterSocial, &palette,
                 );
-                y += 48.0;
-                self.draw_toggle_row(
+                y = self.draw_toggle_row(
                     cx, y, cw, i18n.t("lbl_media_ignore_browsers"),
                     Some(i18n.t("lbl_media_ignore_browsers_hint")),
                     self.cfg.media_ignore_browsers, SettingAction::ToggleMediaIgnoreBrowsers, &palette,
                 );
-                y += 48.0;
             }
 
             SettingsCategory::Modules => {
                 // Opening behavior
                 y = self.draw_section_header(cx, y, i18n.t("sec_tab_behavior"), dim);
-                self.draw_toggle_row(
+                y = self.draw_toggle_row(
                     cx,
                     y,
                     cw,
@@ -1198,7 +1353,7 @@ impl SettingsWindowState {
                     SettingAction::ToggleSmartDefaultTab,
                     &palette,
                 );
-                y += 52.0;
+                y += 14.0;
 
                 // Active tabs in exact user order + Reset Order button
                 let reset_ord_r = rect(cx + cw - 110.0, y - 4.0, 110.0, 24.0);
@@ -1285,7 +1440,7 @@ impl SettingsWindowState {
                     for tab in disabled {
                         let row_r = rect(cx, y, cw, 36.0);
                         self.renderer
-                            .fill_rounded_rect(row_r, 9.0, surf.with_alpha(0.65));
+                            .fill_rounded_rect(row_r, 4.0, surf.with_alpha(surf.a * 0.65));
                         self.renderer.draw_text(
                             i18n.t(tab.i18n_key()),
                             rect(row_r.left + 16.0, row_r.top, 200.0, 36.0),
@@ -1309,38 +1464,48 @@ impl SettingsWindowState {
             SettingsCategory::Weather => {
                 y = self.draw_section_header(cx, y, i18n.t("sec_location"), dim);
 
-                // City Dropdown Selector (no manual typing required)
-                self.draw_label(cx, y, i18n.t("lbl_city"), dim);
-                let dd_x = cx + 180.0;
-                let dd_w = (cw - 180.0).max(180.0);
-                let dd_btn = rect(dd_x, y, dd_w, 34.0);
+                let city_card = rect(cx, y, cw, 52.0);
+                self.renderer.fill_rounded_rect(city_card, 6.0, surf);
+                self.renderer.stroke_rounded_rect(city_card, 6.0, 1.0, border);
+                self.renderer.draw_text(
+                    i18n.t("lbl_city"),
+                    rect(cx + 16.0, city_card.top, 180.0, 52.0),
+                    TextStyle::Body,
+                    fg,
+                    TextAlign::Left,
+                    true,
+                );
+
+                let dd_w = 240.0;
+                let dd_x = city_card.right - 16.0 - dd_w;
+                let dd_btn = rect(dd_x, city_card.top + 10.0, dd_w, 32.0);
                 let dd_hov = is_hov_in_clip(self.hover_pos, dd_btn, clip_r);
                 self.renderer.fill_rounded_rect(
                     dd_btn,
-                    8.0,
+                    5.0,
                     if dd_hov || self.city_dropdown_open {
                         palette.surface_hover
                     } else {
-                        surf
+                        bg
                     },
                 );
                 self.renderer.stroke_rounded_rect(
                     dd_btn,
-                    8.0,
-                    if self.city_dropdown_open { 1.5 } else { 1.0 },
+                    5.0,
+                    if self.city_dropdown_open { 1.3 } else { 1.0 },
                     if self.city_dropdown_open { accent } else { border },
                 );
                 self.renderer.draw_text(
                     &self.cfg.weather_city,
-                    rect(dd_btn.left + 12.0, dd_btn.top, dd_w - 38.0, 34.0),
-                    TextStyle::BodyMedium,
+                    rect(dd_btn.left + 12.0, dd_btn.top, dd_w - 36.0, 32.0),
+                    TextStyle::Body,
                     fg,
                     TextAlign::Left,
                     true,
                 );
                 self.renderer.draw_text(
                     if self.city_dropdown_open { "▴" } else { "▾" },
-                    rect(dd_btn.right - 28.0, dd_btn.top, 22.0, 34.0),
+                    rect(dd_btn.right - 26.0, dd_btn.top, 20.0, 32.0),
                     TextStyle::Body,
                     dim,
                     TextAlign::Center,
@@ -1351,16 +1516,16 @@ impl SettingsWindowState {
                     action: SettingAction::ToggleCityDropdown,
                     in_content: true,
                 });
-                y += 42.0;
+                y += 58.0;
 
                 if self.city_dropdown_open {
                     let visible_rows = 7usize;
                     let row_h = 30.0;
                     let list_h = visible_rows as f32 * row_h + 10.0;
-                    let list_r = rect(dd_x, y, dd_w, list_h);
+                    let list_r = rect(dd_x, y - 2.0, dd_w, list_h);
                     self.city_dropdown_rect = list_r;
-                    self.renderer.fill_rounded_rect(list_r, 10.0, surf);
-                    self.renderer.stroke_rounded_rect(list_r, 10.0, 1.0, border);
+                    self.renderer.fill_rounded_rect(list_r, 6.0, surf);
+                    self.renderer.stroke_rounded_rect(list_r, 6.0, 1.0, border);
 
                     let max_off = CITY_PRESETS.len().saturating_sub(visible_rows);
                     let start = self.city_dropdown_scroll.min(max_off);
@@ -1375,20 +1540,28 @@ impl SettingsWindowState {
                         let selected = self.cfg.weather_city.eq_ignore_ascii_case(city);
                         let hov = is_hov_in_clip(self.hover_pos, item_r, clip_r);
                         if selected {
-                            self.renderer.fill_rounded_rect(item_r, 6.0, accent);
+                            self.renderer.fill_rounded_rect(item_r, 5.0, palette.surface_hover);
+                            self.renderer.fill_rounded_rect(
+                                rect(item_r.left + 1.0, item_r.top + 6.0, 3.0, 16.0),
+                                1.5,
+                                accent,
+                            );
                         } else if hov {
-                            self.renderer
-                                .fill_rounded_rect(item_r, 6.0, palette.surface_hover);
+                            self.renderer.fill_rounded_rect(
+                                item_r,
+                                4.0,
+                                palette.surface_hover.with_alpha(palette.surface_hover.a * 0.65),
+                            );
                         }
                         self.renderer.draw_text(
                             city,
-                            rect(item_r.left + 10.0, item_r.top, (item_r.right - item_r.left - 16.0).max(40.0), row_h - 2.0),
+                            rect(item_r.left + 12.0, item_r.top, (item_r.right - item_r.left - 18.0).max(40.0), row_h - 2.0),
                             if selected {
                                 TextStyle::BodyMedium
                             } else {
                                 TextStyle::Body
                             },
-                            if selected { palette.accent_text } else { fg },
+                            fg,
                             TextAlign::Left,
                             true,
                         );
@@ -1399,7 +1572,6 @@ impl SettingsWindowState {
                         });
                     }
 
-                    // Thin dropdown scrollbar
                     if max_off > 0 {
                         let sb_track = list_h - 16.0;
                         let sb_thumb_h = ((visible_rows as f32 / CITY_PRESETS.len() as f32) * sb_track).clamp(22.0, sb_track);
@@ -1412,14 +1584,13 @@ impl SettingsWindowState {
                         );
                     }
 
-                    y += list_h + 12.0;
+                    y += list_h + 6.0;
                 } else {
                     self.city_dropdown_rect = rect(0.0, 0.0, 0.0, 0.0);
-                    y += 8.0;
                 }
 
                 let unit_opts = [("°C", TempUnit::Celsius), ("°F", TempUnit::Fahrenheit)];
-                self.draw_segmented_row(
+                y = self.draw_segmented_row(
                     cx,
                     y,
                     cw,
@@ -1429,7 +1600,6 @@ impl SettingsWindowState {
                     SettingAction::SetTempUnit,
                     &palette,
                 );
-                y += 46.0;
             }
 
             SettingsCategory::Plugins => {
@@ -1460,7 +1630,9 @@ impl SettingsWindowState {
                     );
                     y += 36.0;
                 } else {
-                    for p in self.plugins.clone() {
+                    let plugins_list = self.plugins.clone();
+                    let p_len = plugins_list.len();
+                    for (idx, p) in plugins_list.into_iter().enumerate() {
                         let is_battery = p.id == "battery-devices";
                         let show_devices = is_battery && p.enabled && self.cfg.peripherals_enabled;
                         let card_h = if show_devices { 164.0 } else { 56.0 };
@@ -1469,6 +1641,19 @@ impl SettingsWindowState {
                         self.renderer.fill_rounded_rect(rr, 10.0, surf);
                         self.renderer.stroke_rounded_rect(rr, 10.0, 1.0, border);
 
+                        // Order index badge
+                        let badge_r = rect(rr.left + 12.0, rr.top + 17.0, 22.0, 22.0);
+                        self.renderer
+                            .fill_rounded_rect(badge_r, 6.0, palette.surface_hover);
+                        self.renderer.draw_text(
+                            &format!("{}", idx + 1),
+                            badge_r,
+                            TextStyle::Micro,
+                            dim,
+                            TextAlign::Center,
+                            true,
+                        );
+
                         let title = if p.version.is_empty() {
                             p.name.clone()
                         } else {
@@ -1476,7 +1661,7 @@ impl SettingsWindowState {
                         };
                         self.renderer.draw_text(
                             &title,
-                            rect(rr.left + 14.0, rr.top + 8.0, cw - 80.0, 20.0),
+                            rect(rr.left + 44.0, rr.top + 8.0, cw - 186.0, 20.0),
                             TextStyle::BodyMedium,
                             if p.enabled { fg } else { dim },
                             TextAlign::Left,
@@ -1485,13 +1670,36 @@ impl SettingsWindowState {
                         if !p.description.is_empty() {
                             self.renderer.draw_text(
                                 &p.description,
-                                rect(rr.left + 14.0, rr.top + 28.0, cw - 80.0, 20.0),
+                                rect(rr.left + 44.0, rr.top + 28.0, cw - 186.0, 20.0),
                                 TextStyle::Caption,
                                 dim,
                                 TextAlign::Left,
                                 true,
                             );
                         }
+
+                        // Up / Down reorder buttons
+                        let up_r = rect(rr.right - 134.0, rr.top + 15.0, 28.0, 26.0);
+                        let dn_r = rect(rr.right - 100.0, rr.top + 15.0, 28.0, 26.0);
+                        let can_up = idx > 0;
+                        let can_dn = idx + 1 < p_len;
+                        self.draw_order_btn(up_r, "↑", can_up, &palette);
+                        self.draw_order_btn(dn_r, "↓", can_dn, &palette);
+                        if can_up {
+                            self.hits.push(HitItem {
+                                rect: up_r,
+                                action: SettingAction::MovePlugin(p.id.clone(), -1),
+                                in_content: true,
+                            });
+                        }
+                        if can_dn {
+                            self.hits.push(HitItem {
+                                rect: dn_r,
+                                action: SettingAction::MovePlugin(p.id.clone(), 1),
+                                in_content: true,
+                            });
+                        }
+
                         let sw_r = rect(rr.right - 54.0, rr.top + 17.0, 40.0, 22.0);
                         self.draw_switch(sw_r, p.enabled, true, &palette);
                         self.hits.push(HitItem {
@@ -1513,34 +1721,31 @@ impl SettingsWindowState {
                             let sx = rr.left + 14.0;
                             let sw = cw - 28.0;
                             let mut sy = div_y + 6.0;
-                            self.draw_toggle_row(
+                            self.draw_sub_toggle_row(
                                 sx,
                                 sy,
                                 sw,
                                 i18n.t("lbl_peripheral_mouse"),
-                                None,
                                 self.cfg.peripherals_mouse,
                                 SettingAction::TogglePeripheralMouse,
                                 &palette,
                             );
                             sy += 34.0;
-                            self.draw_toggle_row(
+                            self.draw_sub_toggle_row(
                                 sx,
                                 sy,
                                 sw,
                                 i18n.t("lbl_peripheral_headset"),
-                                None,
                                 self.cfg.peripherals_headset,
                                 SettingAction::TogglePeripheralHeadset,
                                 &palette,
                             );
                             sy += 34.0;
-                            self.draw_toggle_row(
+                            self.draw_sub_toggle_row(
                                 sx,
                                 sy,
                                 sw,
                                 i18n.t("lbl_peripheral_keyboard"),
-                                None,
                                 self.cfg.peripherals_keyboard,
                                 SettingAction::TogglePeripheralKeyboard,
                                 &palette,
@@ -1553,44 +1758,60 @@ impl SettingsWindowState {
             }
 
             SettingsCategory::About => {
-                // App title & version badge
-                let card = rect(cx, y, cw, 256.0);
-                self.renderer.fill_rounded_rect(card, 12.0, surf);
-                self.renderer.stroke_rounded_rect(card, 12.0, 1.0, border);
+                // Fluent Multi-row About Card with green status pill (like reference Permissions card)
+                let card = rect(cx, y, cw, 266.0);
+                self.renderer.fill_rounded_rect(card, 7.0, surf);
+                self.renderer.stroke_rounded_rect(card, 7.0, 1.0, border);
 
+                icons::draw_info_icon(&self.renderer, cx + 22.0, y + 30.0, 16.0, dim);
                 self.renderer.draw_text(
                     i18n.t("app_name"),
-                    rect(cx + 20.0, y + 18.0, cw - 120.0, 28.0),
-                    TextStyle::Title,
+                    rect(cx + 44.0, y + 12.0, cw - 190.0, 20.0),
+                    TextStyle::BodyMedium,
                     fg,
                     TextAlign::Left,
                     true,
                 );
-                let ver_r = rect(card.right - 72.0, y + 20.0, 52.0, 24.0);
-                self.renderer.fill_rounded_rect(ver_r, 6.0, accent);
                 self.renderer.draw_text(
-                    "v0.2",
-                    ver_r,
+                    "Rust · Direct2D · DirectComposition · WinRT",
+                    rect(cx + 44.0, y + 32.0, cw - 190.0, 16.0),
                     TextStyle::Caption,
-                    palette.accent_text,
-                    TextAlign::Center,
+                    dim,
+                    TextAlign::Left,
+                    true,
+                );
+
+                // Fluent status pill: • Aktif · v0.2
+                let pill_r = rect(card.right - 114.0, y + 18.0, 98.0, 24.0);
+                self.renderer.fill_rounded_rect(
+                    pill_r,
+                    12.0,
+                    palette.success.with_alpha(0.14),
+                );
+                self.renderer
+                    .fill_circle(pill_r.left + 13.0, pill_r.top + 12.0, 3.2, palette.success);
+                self.renderer.draw_text(
+                    "Aktif · v0.2",
+                    rect(pill_r.left + 20.0, pill_r.top, pill_r.right - pill_r.left - 24.0, 24.0),
+                    TextStyle::Micro,
+                    palette.success,
+                    TextAlign::Left,
                     true,
                 );
 
                 self.renderer
-                    .draw_line(cx + 20.0, y + 58.0, card.right - 20.0, y + 58.0, 1.0, border);
+                    .draw_line(card.left, y + 60.0, card.right, y + 60.0, 1.0, border);
 
                 let rows = [
                     (i18n.t("about_version"), "v0.2"),
                     (i18n.t("about_developer"), "Efe Temel"),
                     (i18n.t("about_github"), "github.com/efetemel"),
-                    (i18n.t("about_tech"), "Rust · Direct2D · DirectComposition · WinRT"),
                 ];
                 for (idx, (k, v)) in rows.iter().enumerate() {
-                    let ry = y + 68.0 + idx as f32 * 33.0;
+                    let ry = y + 70.0 + idx as f32 * 32.0;
                     self.renderer.draw_text(
                         k,
-                        rect(cx + 20.0, ry, 140.0, 26.0),
+                        rect(cx + 18.0, ry, 140.0, 24.0),
                         TextStyle::Body,
                         dim,
                         TextAlign::Left,
@@ -1599,7 +1820,7 @@ impl SettingsWindowState {
                     let val_col = if *v == "github.com/efetemel" { accent } else { fg };
                     self.renderer.draw_text(
                         v,
-                        rect(cx + 168.0, ry, cw - 188.0, 26.0),
+                        rect(cx + 168.0, ry, cw - 188.0, 24.0),
                         TextStyle::BodyMedium,
                         val_col,
                         TextAlign::Left,
@@ -1608,32 +1829,38 @@ impl SettingsWindowState {
                 }
 
                 self.renderer.draw_line(
-                    cx + 20.0,
-                    y + 206.0,
-                    card.right - 20.0,
-                    y + 206.0,
+                    card.left,
+                    y + 174.0,
+                    card.right,
+                    y + 174.0,
                     1.0,
                     border,
                 );
                 self.renderer.draw_text(
                     i18n.t("about_batterytray_note"),
-                    rect(cx + 20.0, y + 214.0, cw - 40.0, 32.0),
+                    rect(cx + 18.0, y + 184.0, cw - 36.0, 30.0),
                     TextStyle::CaptionWrap,
                     dim,
                     TextAlign::Left,
                     true,
                 );
 
-                y += 272.0;
-
-                let gh_btn = rect(cx, y, 168.0, 32.0);
-                self.draw_button(gh_btn, i18n.t("about_open_github"), true, false, &palette);
+                self.renderer.draw_line(
+                    card.left,
+                    y + 220.0,
+                    card.right,
+                    y + 220.0,
+                    1.0,
+                    border,
+                );
+                let gh_btn = rect(card.right - 168.0, y + 228.0, 152.0, 28.0);
+                self.draw_button(gh_btn, i18n.t("about_open_github"), false, false, &palette);
                 self.hits.push(HitItem {
                     rect: gh_btn,
                     action: SettingAction::OpenGithub,
                     in_content: true,
                 });
-                y += 44.0;
+                y += 280.0;
             }
         }
 
@@ -1671,16 +1898,17 @@ impl SettingsWindowState {
         self.renderer.end_draw();
     }
 
-    fn draw_section_header(&self, x: f32, y: f32, text: &str, color: Color) -> f32 {
+    fn draw_section_header(&self, x: f32, y: f32, text: &str, _color: Color) -> f32 {
+        let (p, _, _) = self.fluent_palette();
         self.renderer.draw_text(
             text,
-            rect(x, y, 360.0, 18.0),
-            TextStyle::SectionLabel,
-            color,
+            rect(x, y, 420.0, 20.0),
+            TextStyle::BodyMedium,
+            p.text_primary,
             TextAlign::Left,
             true,
         );
-        y + 26.0
+        y + 30.0
     }
 
     fn draw_live_preview(&self, x: f32, y: f32, w: f32, p: &ThemePalette, i18n: &I18n) {
@@ -1748,8 +1976,6 @@ impl SettingsWindowState {
         let hovered = is_hov(self.hover_pos, r);
         let bg = if danger {
             p.danger
-        } else if active {
-            p.accent
         } else if hovered {
             p.surface_hover
         } else {
@@ -1757,17 +1983,62 @@ impl SettingsWindowState {
         };
         let fg = if danger {
             Color::from_rgb(255, 255, 255)
-        } else if active {
-            p.accent_text
         } else {
             p.text_primary
         };
-        self.renderer.fill_rounded_rect(r, 8.0, bg);
-        if !active && !danger {
-            self.renderer.stroke_rounded_rect(r, 8.0, 1.0, p.border);
+        let btn_border = if active && !danger { p.accent } else { p.border };
+        self.renderer.fill_rounded_rect(r, 4.0, bg);
+        if !danger {
+            self.renderer
+                .stroke_rounded_rect(r, 4.0, if active { 1.3 } else { 1.0 }, btn_border);
+            // WinUI 3 ControlElevationBorder subtle top highlight
+            if !active && self.cfg.color_mode == ColorMode::Dark {
+                self.renderer.draw_line(
+                    r.left + 4.0,
+                    r.top + 0.6,
+                    r.right - 4.0,
+                    r.top + 0.6,
+                    1.0,
+                    Color::from_rgba(255, 255, 255, 0.09),
+                );
+            }
         }
         self.renderer
             .draw_text(label, r, TextStyle::Caption, fg, TextAlign::Center, true);
+    }
+
+    fn draw_action_card_row(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        btn_label: &str,
+        danger: bool,
+        action: SettingAction,
+        p: &ThemePalette,
+    ) -> f32 {
+        let card_h = 56.0;
+        let card = rect(x, y, w, card_h);
+        self.renderer.fill_rounded_rect(card, 4.0, p.surface);
+        self.renderer.stroke_rounded_rect(card, 4.0, 1.0, p.border);
+        self.renderer.draw_text(
+            label,
+            rect(x + 16.0, card.top, w - 210.0, card_h),
+            TextStyle::Body,
+            p.text_primary,
+            TextAlign::Left,
+            true,
+        );
+        let bw = (btn_label.chars().count() as f32 * 7.2 + 28.0).clamp(110.0, 210.0);
+        let br = rect(card.right - 16.0 - bw, card.top + 10.0, bw, 32.0);
+        self.draw_button(br, btn_label, danger, danger, p);
+        self.hits.push(HitItem {
+            rect: br,
+            action,
+            in_content: true,
+        });
+        y + card_h + 4.0
     }
 
     fn draw_order_btn(&self, r: D2D_RECT_F, label: &str, enabled: bool, p: &ThemePalette) {
@@ -1775,22 +2046,22 @@ impl SettingsWindowState {
         let bg = if hovered {
             p.surface_hover
         } else {
-            p.background.with_alpha(0.5)
+            p.surface
         };
         let fg = if enabled {
             p.text_primary
         } else {
-            p.text_secondary.with_alpha(0.32)
+            p.text_secondary.with_alpha(p.text_secondary.a * 0.45)
         };
-        self.renderer.fill_rounded_rect(r, 6.0, bg);
+        self.renderer.fill_rounded_rect(r, 4.0, bg);
         self.renderer.stroke_rounded_rect(
             r,
-            6.0,
+            4.0,
             1.0,
             if enabled {
                 p.border
             } else {
-                p.border.with_alpha(0.3)
+                p.border.with_alpha(p.border.a * 0.45)
             },
         );
         self.renderer
@@ -1799,18 +2070,22 @@ impl SettingsWindowState {
 
     fn draw_switch(&self, r: D2D_RECT_F, on: bool, enabled: bool, p: &ThemePalette) {
         let alpha = if enabled { 1.0 } else { 0.45 };
-        let track_bg = if on {
-            p.accent.with_alpha(alpha)
-        } else {
-            p.surface_hover.with_alpha(alpha)
-        };
         let radius = (r.bottom - r.top) * 0.5;
-        self.renderer.fill_rounded_rect(r, radius, track_bg);
-        if !on {
+        if on {
             self.renderer
-                .stroke_rounded_rect(r, radius, 1.0, p.border.with_alpha(alpha));
+                .fill_rounded_rect(r, radius, p.accent.with_alpha(alpha));
+        } else {
+            // Exact WinUI 3 Off switch: hollow track with crisp muted outline
+            let outline = if self.cfg.color_mode == ColorMode::Dark {
+                Color::from_rgb(142, 142, 142).with_alpha(alpha)
+            } else {
+                Color::from_rgb(118, 118, 118).with_alpha(alpha)
+            };
+            self.renderer
+                .fill_rounded_rect(r, radius, p.background.with_alpha(0.35 * alpha));
+            self.renderer.stroke_rounded_rect(r, radius, 1.2, outline);
         }
-        let thumb_r = radius - 3.0;
+        let thumb_r = radius - 3.6;
         let thumb_x = if on {
             r.right - radius
         } else {
@@ -1818,8 +2093,10 @@ impl SettingsWindowState {
         };
         let thumb_col = if on {
             p.accent_text.with_alpha(alpha)
+        } else if self.cfg.color_mode == ColorMode::Dark {
+            Color::from_rgb(208, 208, 208).with_alpha(alpha)
         } else {
-            p.text_primary.with_alpha(alpha)
+            Color::from_rgb(96, 96, 96).with_alpha(alpha)
         };
         self.renderer
             .fill_circle(thumb_x, r.top + radius, thumb_r, thumb_col);
@@ -1835,35 +2112,70 @@ impl SettingsWindowState {
         current: T,
         make_action: impl Fn(T) -> SettingAction,
         p: &ThemePalette,
-    ) {
-        self.draw_label(x, y, label, p.text_secondary);
-        let seg_x = x + 180.0;
-        let seg_w = (w - 180.0).max(160.0);
-        let container = rect(seg_x, y, seg_w, 32.0);
-        self.renderer.fill_rounded_rect(container, 9.0, p.surface);
+    ) -> f32 {
+        let card_h = 56.0;
+        let card = rect(x, y, w, card_h);
+        self.renderer.fill_rounded_rect(card, 4.0, p.surface);
+        self.renderer.stroke_rounded_rect(card, 4.0, 1.0, p.border);
+
+        let seg_w = (match options.len() {
+            1..=2 => 204.0_f32,
+            3 => 296.0_f32,
+            _ => 320.0_f32,
+        })
+        .min((w - 190.0).max(160.0));
+        let seg_x = card.right - 16.0 - seg_w;
+
+        self.renderer.draw_text(
+            label,
+            rect(x + 16.0, card.top, (seg_x - x - 26.0).max(80.0), card_h),
+            TextStyle::Body,
+            p.text_primary,
+            TextAlign::Left,
+            true,
+        );
+
+        let container = rect(seg_x, card.top + 12.0, seg_w, 32.0);
         self.renderer
-            .stroke_rounded_rect(container, 9.0, 1.0, p.border);
+            .fill_rounded_rect(container, 5.0, p.background);
+        self.renderer
+            .stroke_rounded_rect(container, 5.0, 1.0, p.border);
 
         let n = options.len().max(1) as f32;
         let pad = 3.0;
         let item_w = (seg_w - pad * 2.0) / n;
         for (i, (lbl, val)) in options.iter().enumerate() {
-            let ir = rect(seg_x + pad + i as f32 * item_w, y + pad, item_w, 32.0 - pad * 2.0);
+            let ir = rect(
+                seg_x + pad + i as f32 * item_w,
+                container.top + pad,
+                item_w,
+                32.0 - pad * 2.0,
+            );
             let active = *val == current;
             let hovered = is_hov_in_clip(self.hover_pos, ir, self.content_clip);
             if active {
-                self.renderer.fill_rounded_rect(ir, 6.5, p.accent);
+                self.renderer.fill_rounded_rect(ir, 4.0, p.surface_hover);
+                self.renderer.stroke_rounded_rect(ir, 4.0, 1.0, p.border);
+                // WinUI 3 SelectorBar indicator: crisp centered 16x2.5px pill inside the active segment
+                let pill_w = 16.0_f32.min((item_w - 16.0).max(8.0));
+                let pill_x = ir.left + (item_w - pill_w) * 0.5;
+                self.renderer.fill_rounded_rect(
+                    rect(pill_x, ir.bottom - 2.5, pill_w, 2.5),
+                    1.25,
+                    p.accent,
+                );
             } else if hovered {
-                self.renderer
-                    .fill_rounded_rect(ir, 6.5, p.surface_hover.with_alpha(0.7));
+                self.renderer.fill_rounded_rect(
+                    ir,
+                    4.0,
+                    p.surface_hover.with_alpha(p.surface_hover.a * 0.65),
+                );
             }
             self.renderer.draw_text(
                 lbl,
-                ir,
-                TextStyle::Caption,
-                if active {
-                    p.accent_text
-                } else if hovered {
+                rect(ir.left, ir.top - 1.0, item_w, ir.bottom - ir.top),
+                if active { TextStyle::BodyMedium } else { TextStyle::Caption },
+                if active || hovered {
                     p.text_primary
                 } else {
                     p.text_secondary
@@ -1877,6 +2189,7 @@ impl SettingsWindowState {
                 in_content: true,
             });
         }
+        y + card_h + 4.0
     }
 
     fn draw_toggle_row(
@@ -1889,11 +2202,25 @@ impl SettingsWindowState {
         value: bool,
         action: SettingAction,
         p: &ThemePalette,
-    ) {
+    ) -> f32 {
+        let card_h = if hint.is_some() { 64.0 } else { 56.0 };
+        let card = rect(x, y, w, card_h);
+        let hovered = is_hov_in_clip(self.hover_pos, card, self.content_clip);
+        self.renderer.fill_rounded_rect(
+            card,
+            4.0,
+            if hovered {
+                p.surface_hover
+            } else {
+                p.surface
+            },
+        );
+        self.renderer.stroke_rounded_rect(card, 4.0, 1.0, p.border);
+
         if let Some(sub) = hint {
             self.renderer.draw_text(
                 label,
-                rect(x, y, w - 64.0, 20.0),
+                rect(x + 16.0, card.top + 11.0, w - 130.0, 20.0),
                 TextStyle::BodyMedium,
                 p.text_primary,
                 TextAlign::Left,
@@ -1901,8 +2228,8 @@ impl SettingsWindowState {
             );
             self.renderer.draw_text(
                 sub,
-                rect(x, y + 19.0, w - 64.0, 16.0),
-                TextStyle::Micro,
+                rect(x + 16.0, card.top + 32.0, w - 130.0, 16.0),
+                TextStyle::Caption,
                 p.text_secondary,
                 TextAlign::Left,
                 true,
@@ -1910,18 +2237,78 @@ impl SettingsWindowState {
         } else {
             self.renderer.draw_text(
                 label,
-                rect(x, y, w - 64.0, 28.0),
+                rect(x + 16.0, card.top, w - 130.0, card_h),
                 TextStyle::Body,
                 p.text_primary,
                 TextAlign::Left,
                 true,
             );
         }
-        let sw_y = if hint.is_some() { y + 7.0 } else { y + 3.0 };
-        let tr = rect(x + w - 42.0, sw_y, 40.0, 22.0);
+
+        let state_txt = if self.cfg.language == "en" {
+            if value { "On" } else { "Off" }
+        } else if value {
+            "Açık"
+        } else {
+            "Kapalı"
+        };
+        let sw_h = 20.0;
+        let sw_y = card.top + (card_h - sw_h) * 0.5;
+        let tr = rect(card.right - 54.0, sw_y, 38.0, sw_h);
+        self.renderer.draw_text(
+            state_txt,
+            rect(tr.left - 50.0, card.top, 42.0, card_h),
+            TextStyle::Caption,
+            if value { p.text_primary } else { p.text_secondary },
+            TextAlign::Right,
+            true,
+        );
         self.draw_switch(tr, value, true, p);
         self.hits.push(HitItem {
-            rect: rect(x + w - 52.0, sw_y - 4.0, 54.0, 30.0),
+            rect: card,
+            action,
+            in_content: true,
+        });
+        y + card_h + 4.0
+    }
+
+    fn draw_sub_toggle_row(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        value: bool,
+        action: SettingAction,
+        p: &ThemePalette,
+    ) {
+        self.renderer.draw_text(
+            label,
+            rect(x, y, w - 96.0, 28.0),
+            TextStyle::Body,
+            p.text_primary,
+            TextAlign::Left,
+            true,
+        );
+        let state_txt = if self.cfg.language == "en" {
+            if value { "On" } else { "Off" }
+        } else if value {
+            "Açık"
+        } else {
+            "Kapalı"
+        };
+        let tr = rect(x + w - 40.0, y + 4.0, 38.0, 20.0);
+        self.renderer.draw_text(
+            state_txt,
+            rect(tr.left - 48.0, y, 42.0, 28.0),
+            TextStyle::Caption,
+            if value { p.text_primary } else { p.text_secondary },
+            TextAlign::Right,
+            true,
+        );
+        self.draw_switch(tr, value, true, p);
+        self.hits.push(HitItem {
+            rect: rect(x + w - 92.0, y, 92.0, 28.0),
             action,
             in_content: true,
         });
@@ -1939,40 +2326,50 @@ impl SettingsWindowState {
         p: &ThemePalette,
     ) -> f32 {
         let norm = norm.clamp(0.0, 1.0);
-        self.draw_label(x, y, label, p.text_secondary);
+        let card_h = 56.0;
+        let card = rect(x, y, w, card_h);
+        self.renderer.fill_rounded_rect(card, 4.0, p.surface);
+        self.renderer.stroke_rounded_rect(card, 4.0, 1.0, p.border);
 
-        let val_w = 64.0;
-        let track_left = x + 180.0;
-        let track_w = (w - 180.0 - val_w - 12.0).max(90.0);
-        let cy = y + 15.0;
+        let val_w = 58.0;
+        let track_w = 220.0_f32.min((w - 280.0).max(120.0));
+        let track_left = card.right - 16.0 - val_w - 12.0 - track_w;
+        let cy = card.top + card_h * 0.5;
 
-        // Track background
+        self.renderer.draw_text(
+            label,
+            rect(x + 16.0, card.top, (track_left - x - 26.0).max(90.0), card_h),
+            TextStyle::Body,
+            p.text_primary,
+            TextAlign::Left,
+            true,
+        );
+
         self.renderer
-            .fill_rounded_rect(rect(track_left, cy - 2.5, track_w, 5.0), 2.5, p.surface_hover);
-        // Active fill
+            .fill_rounded_rect(rect(track_left, cy - 2.0, track_w, 4.0), 2.0, p.surface_hover);
         let fill_w = (track_w * norm).max(4.0);
         self.renderer
-            .fill_rounded_rect(rect(track_left, cy - 2.5, fill_w, 5.0), 2.5, p.accent);
-        // Thumb
+            .fill_rounded_rect(rect(track_left, cy - 2.0, fill_w, 4.0), 2.0, p.accent);
+
         let thumb_x = track_left + track_w * norm;
         let is_dragging = self
             .active_drag
             .as_ref()
             .map(|d| matches!(d, ActiveDrag::Slider { kind: k, .. } if *k == kind))
             .unwrap_or(false);
-        let hit_r = rect(track_left - 8.0, y + 2.0, track_w + 16.0, 26.0);
+        let hit_r = rect(track_left - 8.0, card.top + 8.0, track_w + 16.0, 36.0);
         let hovered = is_dragging || is_hov_in_clip(self.hover_pos, hit_r, self.content_clip);
-        let thumb_rad = if hovered { 7.5 } else { 6.5 };
-        self.renderer.fill_circle(thumb_x, cy, thumb_rad, p.text_primary);
-        self.renderer
-            .stroke_circle(thumb_x, cy, thumb_rad, 1.5, p.accent);
+        let outer_r = if hovered { 8.0 } else { 7.0 };
+        let inner_r = if hovered { 4.8 } else { 4.0 };
+        self.renderer.fill_circle(thumb_x, cy, outer_r, p.surface_hover);
+        self.renderer.stroke_circle(thumb_x, cy, outer_r, 1.0, p.border);
+        self.renderer.fill_circle(thumb_x, cy, inner_r, p.accent);
 
-        // Value readout
         self.renderer.draw_text(
             value_txt,
-            rect(x + w - val_w, y, val_w, 30.0),
+            rect(card.right - val_w - 16.0, card.top, val_w, card_h),
             TextStyle::Caption,
-            p.text_primary,
+            p.text_secondary,
             TextAlign::Right,
             true,
         );
@@ -1986,7 +2383,7 @@ impl SettingsWindowState {
             },
             in_content: true,
         });
-        y + 36.0
+        y + card_h + 4.0
     }
 
     fn draw_text_box(
@@ -1997,18 +2394,42 @@ impl SettingsWindowState {
         swatch: Option<Color>,
         p: &ThemePalette,
     ) {
-        self.renderer.fill_rounded_rect(ir, 8.0, p.surface);
-        self.renderer.stroke_rounded_rect(
+        self.renderer.fill_rounded_rect(
             ir,
-            8.0,
-            if focused { 1.6 } else { 1.0 },
-            if focused { p.accent } else { p.border },
+            4.0,
+            if focused {
+                p.background
+            } else {
+                p.surface_hover
+            },
         );
+        self.renderer.stroke_rounded_rect(ir, 4.0, 1.0, p.border);
+        // Official WinUI 3 TextBox signature: 2px bottom accent bar on focus
+        if focused {
+            self.renderer.fill_rounded_rect(
+                rect(ir.left + 1.0, ir.bottom - 2.0, (ir.right - ir.left - 2.0).max(4.0), 2.0),
+                1.0,
+                p.accent,
+            );
+        } else {
+            self.renderer.draw_line(
+                ir.left + 3.0,
+                ir.bottom - 0.5,
+                ir.right - 3.0,
+                ir.bottom - 0.5,
+                1.0,
+                if self.cfg.color_mode == ColorMode::Dark {
+                    Color::from_rgba(255, 255, 255, 0.35)
+                } else {
+                    Color::from_rgba(0, 0, 0, 0.32)
+                },
+            );
+        }
         let mut text_left = ir.left + 10.0;
         if let Some(col) = swatch {
-            let sr = rect(ir.left + 8.0, ir.top + 7.0, 18.0, 18.0);
-            self.renderer.fill_rounded_rect(sr, 5.0, col);
-            self.renderer.stroke_rounded_rect(sr, 5.0, 1.0, p.border);
+            let sr = rect(ir.left + 7.0, ir.top + 7.0, 18.0, 18.0);
+            self.renderer.fill_rounded_rect(sr, 4.0, col);
+            self.renderer.stroke_rounded_rect(sr, 4.0, 1.0, p.border);
             text_left = sr.right + 8.0;
         }
         let display = if focused {
@@ -2016,9 +2437,10 @@ impl SettingsWindowState {
         } else {
             value.to_string()
         };
+        let h = ir.bottom - ir.top;
         self.renderer.draw_text(
             &display,
-            rect(text_left, ir.top, (ir.right - text_left - 10.0).max(20.0), 32.0),
+            rect(text_left, ir.top, (ir.right - text_left - 10.0).max(20.0), h),
             TextStyle::Body,
             p.text_primary,
             TextAlign::Left,
@@ -2037,15 +2459,29 @@ impl SettingsWindowState {
         field: TextFieldFocus,
         swatch: Option<Color>,
         p: &ThemePalette,
-    ) {
-        self.draw_label(x, y, label, p.text_secondary);
-        let ir = rect(x + 180.0, y, (w - 180.0).max(140.0), 32.0);
+    ) -> f32 {
+        let card_h = 56.0;
+        let card = rect(x, y, w, card_h);
+        self.renderer.fill_rounded_rect(card, 4.0, p.surface);
+        self.renderer.stroke_rounded_rect(card, 4.0, 1.0, p.border);
+
+        let inp_w = 240.0_f32.min((w - 200.0).max(140.0));
+        let ir = rect(card.right - 16.0 - inp_w, card.top + 10.0, inp_w, 32.0);
+        self.renderer.draw_text(
+            label,
+            rect(x + 16.0, card.top, (ir.left - x - 26.0).max(80.0), card_h),
+            TextStyle::Body,
+            p.text_primary,
+            TextAlign::Left,
+            true,
+        );
         self.draw_text_box(ir, value, focused, swatch, p);
         self.hits.push(HitItem {
             rect: ir,
             action: SettingAction::FocusField(field),
             in_content: true,
         });
+        y + card_h + 4.0
     }
 
     fn apply_slider(&mut self, kind: SliderKind, track_left: f32, track_w: f32, mouse_x: f32) {
@@ -2297,6 +2733,18 @@ impl SettingsWindowState {
                         item.enabled = !self.cfg.disabled_plugins.contains(&id);
                     }
                 }
+                reload_plugins = true;
+            }
+            SettingAction::MovePlugin(id, delta) => {
+                let ids: Vec<String> = self.plugins.iter().map(|p| p.id.clone()).collect();
+                self.cfg.move_plugin(&id, delta, &ids);
+                let order = self.cfg.plugin_order.clone();
+                self.plugins.sort_by_key(|p| {
+                    order
+                        .iter()
+                        .position(|oid| oid == &p.id)
+                        .unwrap_or(usize::MAX)
+                });
                 reload_plugins = true;
             }
             SettingAction::TogglePeripheralsEnabled => {

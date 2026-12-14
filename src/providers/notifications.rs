@@ -1,8 +1,12 @@
 use chrono::{Local, TimeZone};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+pub const LOCAL_NOTIF_BASE: u32 = 0xF000_0000;
+static LOCAL_NOTIF_SEQ: AtomicU32 = AtomicU32::new(1);
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
@@ -25,6 +29,32 @@ pub struct NotificationsSnapshot {
     pub restricted: bool,
     pub latest_peek: Option<NotificationItem>,
     pub latest_peek_seq: u64,
+}
+
+impl NotificationsSnapshot {
+    pub fn push_local_notification(
+        &mut self,
+        app_name: impl Into<String>,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) {
+        let now = Local::now();
+        let id = LOCAL_NOTIF_BASE.wrapping_add(LOCAL_NOTIF_SEQ.fetch_add(1, Ordering::Relaxed));
+        let item = NotificationItem {
+            id,
+            app_name: app_name.into(),
+            title: title.into(),
+            body: body.into(),
+            time_label: now.format("%H:%M").to_string(),
+            created_unix: now.timestamp(),
+        };
+        // Avoid stacking duplicate local alerts for the same device/title
+        self.items
+            .retain(|existing| !(existing.id >= LOCAL_NOTIF_BASE && existing.app_name == item.app_name && existing.title == item.title));
+        self.items.insert(0, item.clone());
+        self.latest_peek = Some(item);
+        self.latest_peek_seq = self.latest_peek_seq.wrapping_add(1);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -143,13 +173,19 @@ fn run_notification_loop(
             first_pass = false;
 
             let mut guard = state.lock().unwrap();
-            let changed = guard.items.len() != parsed.len()
-                || guard
-                    .items
-                    .first()
-                    .map(|i| i.id)
-                    != parsed.first().map(|i| i.id);
-            guard.items = parsed;
+            let local_items: Vec<NotificationItem> = guard
+                .items
+                .iter()
+                .filter(|i| i.id >= LOCAL_NOTIF_BASE)
+                .cloned()
+                .collect();
+            let mut merged = parsed;
+            merged.extend(local_items);
+            merged.sort_by(|a, b| b.created_unix.cmp(&a.created_unix).then_with(|| b.id.cmp(&a.id)));
+
+            let changed = guard.items.len() != merged.len()
+                || guard.items.first().map(|i| i.id) != merged.first().map(|i| i.id);
+            guard.items = merged;
             if let Some(peek) = newly_arrived {
                 guard.latest_peek = Some(peek);
                 guard.latest_peek_seq = guard.latest_peek_seq.wrapping_add(1);

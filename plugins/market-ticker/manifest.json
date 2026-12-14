@@ -1,0 +1,8 @@
+{
+  "id": "market-ticker",
+  "name": "Piyasa",
+  "description": "USD/TRY, EUR/TRY, Gram Altın, BTC ve ETH canlı fiyat takibi",
+  "version": "1.0.0",
+  "author": "DynamicIsland",
+  "tick_ms": 5000
+}

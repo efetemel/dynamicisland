@@ -1,11 +1,20 @@
+pub mod audio;
 pub mod calendar;
+pub mod clipboard;
+pub mod colorpicker;
 pub mod fixtures;
 pub mod lyrics;
+pub mod markets;
 pub mod media;
 pub mod notifications;
 pub mod peripherals;
+pub mod ping;
+pub mod quick_controls;
 pub mod screenshot;
+pub mod steam;
 pub mod system;
+pub mod timer;
+pub mod translate;
 pub mod weather;
 
 use crate::config::AppConfig;

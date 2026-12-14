@@ -1,0 +1,8 @@
+{
+  "id": "net-ping",
+  "name": "Ping",
+  "description": "Cloudflare, Google ve Valve EU canlı gecikme, jitter ve kayıp takibi",
+  "version": "1.0.0",
+  "author": "DynamicIsland",
+  "tick_ms": 2000
+}

@@ -1,0 +1,8 @@
+{
+  "id": "clipboard-history",
+  "name": "Pano",
+  "description": "Son 15 kopyalanan metne tek tıkla geri dönün",
+  "version": "1.0.0",
+  "author": "DynamicIsland",
+  "tick_ms": 1500
+}

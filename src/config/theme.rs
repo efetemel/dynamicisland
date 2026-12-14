@@ -13,15 +13,17 @@ pub enum ThemePreset {
     ForestAmber,
     Terracotta,
     LiquidGlass,
+    WinUI3,
 }
 
 impl ThemePreset {
-    pub const ALL: [ThemePreset; 5] = [
+    pub const ALL: [ThemePreset; 6] = [
         ThemePreset::Obsidian,
         ThemePreset::Mediterranean,
         ThemePreset::ForestAmber,
         ThemePreset::Terracotta,
         ThemePreset::LiquidGlass,
+        ThemePreset::WinUI3,
     ];
 
     pub fn i18n_key(&self) -> &'static str {
@@ -31,6 +33,7 @@ impl ThemePreset {
             ThemePreset::ForestAmber => "theme_forest",
             ThemePreset::Terracotta => "theme_terracotta",
             ThemePreset::LiquidGlass => "theme_liquid_glass",
+            ThemePreset::WinUI3 => "theme_winui3",
         }
     }
 }
@@ -64,6 +67,11 @@ impl Color {
 
     pub fn with_alpha(mut self, a: f32) -> Self {
         self.a = a.clamp(0.0, 1.0);
+        self
+    }
+
+    pub fn mul_alpha(mut self, factor: f32) -> Self {
+        self.a = (self.a * factor).clamp(0.0, 1.0);
         self
     }
 
@@ -363,6 +371,38 @@ impl ThemePalette {
                 chart_down: Color::from_rgb(0, 122, 255),
                 chart_up: Color::from_rgb(232, 114, 52),
             },
+
+            // 6. WinUI 3 (Fluent) — Windows 11 Acrylic Control Center & Icon Dock
+            (ThemePreset::WinUI3, ColorMode::Dark) => Self {
+                background: Color::from_rgba(26, 30, 36, 0.92),
+                surface: Color::from_rgb(38, 43, 51),
+                surface_hover: Color::from_rgb(52, 58, 68),
+                border: Color::from_rgba(255, 255, 255, 0.088),
+                text_primary: Color::from_rgb(245, 247, 250),
+                text_secondary: Color::from_rgba(245, 247, 250, 0.68),
+                accent: Color::from_rgb(140, 200, 255), // Windows 11 Fluent Sky Blue (#8CC8FF)
+                accent_text: Color::from_rgb(16, 20, 26),
+                success: Color::from_rgb(108, 203, 95),
+                warning: Color::from_rgb(252, 225, 0),
+                danger: Color::from_rgb(255, 153, 164),
+                chart_down: Color::from_rgb(140, 200, 255),
+                chart_up: Color::from_rgb(232, 141, 109),
+            },
+            (ThemePreset::WinUI3, ColorMode::Light) => Self {
+                background: Color::from_rgba(243, 245, 248, 0.94),
+                surface: Color::from_rgb(255, 255, 255),
+                surface_hover: Color::from_rgb(236, 239, 244),
+                border: Color::from_rgba(0, 0, 0, 0.085),
+                text_primary: Color::from_rgb(22, 24, 28),
+                text_secondary: Color::from_rgba(22, 24, 28, 0.62),
+                accent: Color::from_rgb(0, 103, 192), // Windows 11 Fluent Blue (#0067C0)
+                accent_text: Color::from_rgb(255, 255, 255),
+                success: Color::from_rgb(15, 123, 15),
+                warning: Color::from_rgb(157, 93, 0),
+                danger: Color::from_rgb(196, 43, 28),
+                chart_down: Color::from_rgb(0, 103, 192),
+                chart_up: Color::from_rgb(206, 98, 56),
+            },
         };
 
         if let Some(c) = custom.background.as_deref().and_then(Color::from_hex) {
@@ -456,5 +496,27 @@ mod tests {
             (light.surface.luminance() - light.text_primary.luminance()).abs() > 0.65,
             "Light Liquid Glass must have crisp contrast between text and surface"
         );
+    }
+
+    #[test]
+    fn winui3_theme_has_clean_contrast_in_both_modes() {
+        let dark = ThemePalette::resolve(
+            ThemePreset::WinUI3,
+            ColorMode::Dark,
+            0.92,
+            &CustomColors::default(),
+        );
+        assert!(dark.text_primary.luminance() > 0.90);
+        assert!(dark.accent.luminance() > 0.45);
+        assert!(dark.accent_text.luminance() < 0.15);
+
+        let light = ThemePalette::resolve(
+            ThemePreset::WinUI3,
+            ColorMode::Light,
+            0.94,
+            &CustomColors::default(),
+        );
+        assert!(light.text_primary.luminance() < 0.15);
+        assert!(light.accent_text.luminance() > 0.90);
     }
 }

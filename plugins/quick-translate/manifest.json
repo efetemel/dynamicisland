@@ -1,0 +1,8 @@
+{
+  "id": "quick-translate",
+  "name": "Çeviri",
+  "description": "Panoya kopyalanan metni otomatik Türkçe / İngilizce çevirir",
+  "version": "1.0.0",
+  "author": "DynamicIsland",
+  "tick_ms": 1000
+}

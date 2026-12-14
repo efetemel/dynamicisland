@@ -292,18 +292,24 @@ impl D2DRenderer {
         }
     }
 
-    pub fn end_draw(&self) {
+    /// Ends draw and presents with VSync. Returns `true` if the D2D target was lost (`D2DERR_RECREATE_TARGET`).
+    pub fn end_draw(&self) -> bool {
+        const D2DERR_RECREATE_TARGET_HR: i32 = 0x8899000Cu32 as i32;
         unsafe {
-            let _ = self.dc.EndDraw(None, None);
+            let res = self.dc.EndDraw(None, None);
             let _ = self.swap_chain.Present(1, Default::default());
+            matches!(res, Err(ref e) if e.code().0 == D2DERR_RECREATE_TARGET_HR)
         }
     }
 
     /// Presents without blocking for VSync (used when externally paced by DwmFlush).
-    pub fn end_draw_immediate(&self) {
+    /// Returns `true` if the D2D target was lost (`D2DERR_RECREATE_TARGET`).
+    pub fn end_draw_immediate(&self) -> bool {
+        const D2DERR_RECREATE_TARGET_HR: i32 = 0x8899000Cu32 as i32;
         unsafe {
-            let _ = self.dc.EndDraw(None, None);
+            let res = self.dc.EndDraw(None, None);
             let _ = self.swap_chain.Present(0, Default::default());
+            matches!(res, Err(ref e) if e.code().0 == D2DERR_RECREATE_TARGET_HR)
         }
     }
 
@@ -403,22 +409,52 @@ impl D2DRenderer {
             TextStyle::SectionLabel => &self.fmt_section,
         };
         self.set_brush(color);
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            let h_align = match align {
-                TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
-                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            };
-            let v_align = if v_center {
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        let h_align = match align {
+            TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+            TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+            TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+        };
+        let v_align = if v_center {
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        } else {
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+        };
+        // Zero-allocation stack buffer for 99% of UI labels (<= 128 UTF-16 units)
+        let mut stack_buf = [0u16; 128];
+        let mut stack_len = 0usize;
+        let mut overflow = false;
+        for unit in text.encode_utf16() {
+            if stack_len < stack_buf.len() {
+                stack_buf[stack_len] = unit;
+                stack_len += 1;
             } else {
-                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
-            };
+                overflow = true;
+                break;
+            }
+        }
+        unsafe {
             let _ = fmt.SetTextAlignment(h_align);
             let _ = fmt.SetParagraphAlignment(v_align);
-            self.dc
-                .DrawText(&wide, fmt, &r, &self.brush, Default::default(), Default::default());
+            if !overflow {
+                self.dc.DrawText(
+                    &stack_buf[..stack_len],
+                    fmt,
+                    &r,
+                    &self.brush,
+                    Default::default(),
+                    Default::default(),
+                );
+            } else {
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                self.dc.DrawText(
+                    &wide,
+                    fmt,
+                    &r,
+                    &self.brush,
+                    Default::default(),
+                    Default::default(),
+                );
+            }
         }
     }
 

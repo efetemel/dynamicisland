@@ -1409,6 +1409,125 @@ pub fn locate_ajazz_mouse(list: &DeviceList) -> Option<MouseReading> {
     candidates.into_iter().next()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatteryAlert {
+    pub device_name: String,
+    pub threshold: u8,
+    pub battery: u8,
+}
+
+#[derive(Debug, Default)]
+struct DeviceAlertState {
+    initialized: bool,
+    last_notified_tier: Option<u8>,
+}
+
+/// Tracks battery thresholds (50%, 20%, 10%) per peripheral with hysteresis so
+/// alerts fire cleanly once per threshold crossing and reset after recharging.
+#[derive(Debug, Default)]
+pub struct BatteryAlertTracker {
+    mouse: DeviceAlertState,
+    headset: DeviceAlertState,
+    keyboard: DeviceAlertState,
+}
+
+impl BatteryAlertTracker {
+    pub fn check(&mut self, snap: &PeripheralsSnapshot) -> Vec<BatteryAlert> {
+        let mut alerts = Vec::new();
+        if !snap.enabled {
+            return alerts;
+        }
+        if snap.mouse_enabled {
+            if let Some(a) = Self::eval_device(&mut self.mouse, &snap.mouse) {
+                alerts.push(a);
+            }
+        }
+        if snap.headset_enabled {
+            if let Some(a) = Self::eval_device(&mut self.headset, &snap.headset) {
+                alerts.push(a);
+            }
+        }
+        if snap.keyboard_enabled {
+            if let Some(a) = Self::eval_device(&mut self.keyboard, &snap.keyboard) {
+                alerts.push(a);
+            }
+        }
+        alerts
+    }
+
+    fn tier_for(pct: u8) -> Option<u8> {
+        if pct <= 10 {
+            Some(10)
+        } else if pct <= 20 {
+            Some(20)
+        } else if pct <= 50 {
+            Some(50)
+        } else {
+            None
+        }
+    }
+
+    fn eval_device(st: &mut DeviceAlertState, dev: &DeviceBatteryState) -> Option<BatteryAlert> {
+        if dev.status != "online" {
+            return None;
+        }
+        let pct = dev.battery?;
+
+        // Recharging or recovered above threshold (+5% hysteresis): relax alert floor
+        if dev.charging {
+            st.initialized = true;
+            if pct >= 55 {
+                st.last_notified_tier = None;
+            } else if pct >= 25 && matches!(st.last_notified_tier, Some(10 | 20)) {
+                st.last_notified_tier = Some(50);
+            } else if pct >= 15 && st.last_notified_tier == Some(10) {
+                st.last_notified_tier = Some(20);
+            }
+            return None;
+        }
+
+        if pct >= 55 {
+            st.initialized = true;
+            st.last_notified_tier = None;
+            return None;
+        } else if pct >= 25 && matches!(st.last_notified_tier, Some(10 | 20)) {
+            st.last_notified_tier = Some(50);
+        } else if pct >= 15 && st.last_notified_tier == Some(10) {
+            st.last_notified_tier = Some(20);
+        }
+
+        let tier = Self::tier_for(pct)?;
+
+        if !st.initialized {
+            st.initialized = true;
+            st.last_notified_tier = Some(tier);
+            // On startup, alert immediately if already low/critical (<=20%) or right at 50%
+            if tier <= 20 || pct == 50 {
+                return Some(BatteryAlert {
+                    device_name: dev.name.to_string(),
+                    threshold: tier,
+                    battery: pct,
+                });
+            }
+            return None;
+        }
+
+        let should_fire = match st.last_notified_tier {
+            None => true,
+            Some(prev) => tier < prev,
+        };
+        if should_fire {
+            st.last_notified_tier = Some(tier);
+            return Some(BatteryAlert {
+                device_name: dev.name.to_string(),
+                threshold: tier,
+                battery: pct,
+            });
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1485,5 +1604,52 @@ mod tests {
         let fr = parse_res_read_battery(&feat.buf).unwrap();
         assert_eq!(fr.battery, Some(74));
         assert!(fr.is_charging);
+    }
+
+    #[test]
+    fn battery_alerts_fire_at_50_20_10_and_reset_on_charge() {
+        let mut tracker = BatteryAlertTracker::default();
+        let mut snap = PeripheralsSnapshot::new(true, true, false, false);
+        snap.mouse.status = "online".into();
+
+        // Start above 50%: no alert
+        snap.mouse.battery = Some(60);
+        assert!(tracker.check(&snap).is_empty());
+
+        // Drop to 50%: fires 50% alert once
+        snap.mouse.battery = Some(50);
+        let a = tracker.check(&snap);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].threshold, 50);
+
+        // Stays at 49% or bounces 51% (within hysteresis): no duplicate
+        snap.mouse.battery = Some(49);
+        assert!(tracker.check(&snap).is_empty());
+        snap.mouse.battery = Some(51);
+        assert!(tracker.check(&snap).is_empty());
+        snap.mouse.battery = Some(48);
+        assert!(tracker.check(&snap).is_empty());
+
+        // Drop to 20%: fires 20% alert
+        snap.mouse.battery = Some(20);
+        let a = tracker.check(&snap);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].threshold, 20);
+
+        // Drop to 10%: fires 10% alert
+        snap.mouse.battery = Some(10);
+        let a = tracker.check(&snap);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].threshold, 10);
+
+        // Recharged to 80%, then drops to 50% again: alerts again
+        snap.mouse.charging = true;
+        snap.mouse.battery = Some(80);
+        assert!(tracker.check(&snap).is_empty());
+        snap.mouse.charging = false;
+        snap.mouse.battery = Some(50);
+        let a = tracker.check(&snap);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].threshold, 50);
     }
 }

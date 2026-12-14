@@ -15,17 +15,17 @@ pub enum IslandTab {
     Notifications,
     Screenshot,
     Plugins,
+    ControlCenter,
 }
 
 impl IslandTab {
-    pub const ALL: [IslandTab; 8] = [
+    pub const ALL: [IslandTab; 7] = [
         IslandTab::Overview,
         IslandTab::Media,
         IslandTab::Calendar,
         IslandTab::System,
         IslandTab::Weather,
         IslandTab::Notifications,
-        IslandTab::Screenshot,
         IslandTab::Plugins,
     ];
 
@@ -39,6 +39,7 @@ impl IslandTab {
             IslandTab::Notifications => "tab_notifications",
             IslandTab::Screenshot => "tab_screenshot",
             IslandTab::Plugins => "tab_plugins",
+            IslandTab::ControlCenter => "tab_control_center",
         }
     }
 }
@@ -113,6 +114,7 @@ impl TabTransition {
 pub enum DisplayMode {
     AlwaysPill,
     AutoHide,
+    TeardropNotch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +180,7 @@ pub struct AppConfig {
 
     // Plugins
     pub disabled_plugins: Vec<String>,
+    pub plugin_order: Vec<String>,
     pub peripherals_enabled: bool,
     pub peripherals_mouse: bool,
     pub peripherals_headset: bool,
@@ -254,6 +257,7 @@ impl Default for AppConfig {
             temp_unit: TempUnit::Celsius,
 
             disabled_plugins: Vec::new(),
+            plugin_order: Vec::new(),
             peripherals_enabled: true,
             peripherals_mouse: true,
             peripherals_headset: true,
@@ -283,12 +287,10 @@ impl AppConfig {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(mut cfg) = toml::from_str::<AppConfig>(&raw) {
                 let mut seen = std::collections::HashSet::new();
-                cfg.enabled_tabs.retain(|t| seen.insert(*t));
-                if cfg.config_version < 2 {
-                    if !cfg.enabled_tabs.contains(&IslandTab::Screenshot) {
-                        cfg.enabled_tabs.push(IslandTab::Screenshot);
-                    }
-                    cfg.config_version = 2;
+                cfg.enabled_tabs
+                    .retain(|t| *t != IslandTab::Screenshot && seen.insert(*t));
+                if cfg.config_version < 3 {
+                    cfg.config_version = 3;
                     let _ = cfg.save();
                 }
                 if cfg.enabled_tabs.is_empty() {
@@ -360,9 +362,31 @@ impl AppConfig {
         self.enabled_tabs = IslandTab::ALL.to_vec();
     }
 
+    pub fn move_plugin(&mut self, id: &str, delta: isize, current_ids: &[String]) {
+        for cid in current_ids {
+            if !self.plugin_order.iter().any(|x| x == cid) {
+                self.plugin_order.push(cid.clone());
+            }
+        }
+        self.plugin_order
+            .retain(|x| current_ids.iter().any(|cid| cid == x));
+
+        if let Some(pos) = self.plugin_order.iter().position(|x| x == id) {
+            let new_pos = (pos as isize + delta)
+                .clamp(0, self.plugin_order.len() as isize - 1) as usize;
+            if new_pos != pos {
+                let item = self.plugin_order.remove(pos);
+                self.plugin_order.insert(new_pos, item);
+            }
+        }
+    }
+
     pub fn resolve_default_tab(&self, has_media: bool) -> IslandTab {
         if has_media && self.is_tab_enabled(IslandTab::Media) {
             return IslandTab::Media;
+        }
+        if self.theme_preset == ThemePreset::WinUI3 {
+            return IslandTab::ControlCenter;
         }
         if self.is_tab_enabled(IslandTab::Overview) {
             return IslandTab::Overview;
@@ -433,5 +457,21 @@ mod tests {
         cfg.toggle_tab(IslandTab::Weather);
         let ordered = cfg.ordered_tabs();
         assert_eq!(ordered.last().unwrap(), &(IslandTab::Weather, false));
+
+        let ids = vec![
+            "audio-mixer".to_string(),
+            "battery-devices".to_string(),
+            "match-fixtures".to_string(),
+        ];
+        cfg.move_plugin("match-fixtures", -1, &ids);
+        assert_eq!(
+            cfg.plugin_order,
+            vec!["audio-mixer", "match-fixtures", "battery-devices"]
+        );
+        cfg.move_plugin("match-fixtures", -1, &ids);
+        assert_eq!(
+            cfg.plugin_order,
+            vec!["match-fixtures", "audio-mixer", "battery-devices"]
+        );
     }
 }

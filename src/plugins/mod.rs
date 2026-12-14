@@ -1,7 +1,15 @@
 pub mod ui;
 
+use crate::providers::audio::{AudioCommand, AudioHandle};
+use crate::providers::clipboard::ClipboardHandle;
+use crate::providers::colorpicker::ColorPickerHandle;
 use crate::providers::fixtures::{FixturesHandle, MatchFixture};
+use crate::providers::markets::MarketsHandle;
 use crate::providers::peripherals::{DeviceBatteryState, PeripheralsHandle};
+use crate::providers::ping::PingHandle;
+use crate::providers::steam::SteamHandle;
+use crate::providers::timer::{TimerHandle, TimerMode};
+use crate::providers::translate::TranslateHandle;
 use rhai::{Array, Dynamic, Engine, Map, Scope, AST};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -9,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use ui::{parse_render_tree, PluginRenderTree};
 
-const BUILTIN_PLUGINS: [(&str, &str, &str); 2] = [
+const BUILTIN_PLUGINS: [(&str, &str, &str); 5] = [
     (
         "battery-devices",
         include_str!("../../plugins/battery-devices/manifest.json"),
@@ -20,6 +28,30 @@ const BUILTIN_PLUGINS: [(&str, &str, &str); 2] = [
         include_str!("../../plugins/match-fixtures/manifest.json"),
         include_str!("../../plugins/match-fixtures/main.rhai"),
     ),
+    (
+        "market-ticker",
+        include_str!("../../plugins/market-ticker/manifest.json"),
+        include_str!("../../plugins/market-ticker/main.rhai"),
+    ),
+    (
+        "steam-tracker",
+        include_str!("../../plugins/steam-tracker/manifest.json"),
+        include_str!("../../plugins/steam-tracker/main.rhai"),
+    ),
+    (
+        "quick-translate",
+        include_str!("../../plugins/quick-translate/manifest.json"),
+        include_str!("../../plugins/quick-translate/main.rhai"),
+    ),
+];
+
+/// Built-in utilities that now live natively inside the Control Center (⚙) rather than the Plugins dock.
+const CONTROL_CENTER_NATIVE_IDS: [&str; 5] = [
+    "audio-mixer",
+    "clipboard-history",
+    "net-ping",
+    "quick-timer",
+    "color-picker",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +85,14 @@ pub struct PluginManager {
     pub active_index: usize,
     pub peripherals: PeripheralsHandle,
     pub fixtures: FixturesHandle,
+    pub audio: AudioHandle,
+    pub clipboard: ClipboardHandle,
+    pub ping: PingHandle,
+    pub markets: MarketsHandle,
+    pub steam: SteamHandle,
+    pub timer: TimerHandle,
+    pub translate: TranslateHandle,
+    pub colorpicker: ColorPickerHandle,
 }
 
 fn fixture_to_map(m: &MatchFixture) -> Dynamic {
@@ -92,7 +132,18 @@ fn device_to_map(d: &DeviceBatteryState) -> Dynamic {
 }
 
 impl PluginManager {
-    pub fn new(peripherals: PeripheralsHandle, fixtures: FixturesHandle) -> Self {
+    pub fn new(
+        peripherals: PeripheralsHandle,
+        fixtures: FixturesHandle,
+        audio: AudioHandle,
+        clipboard: ClipboardHandle,
+        ping: PingHandle,
+        markets: MarketsHandle,
+        steam: SteamHandle,
+        timer: TimerHandle,
+        translate: TranslateHandle,
+        colorpicker: ColorPickerHandle,
+    ) -> Self {
         let mut engine = Engine::new();
         engine.set_max_operations(50_000);
         engine.set_max_call_levels(16);
@@ -148,12 +199,276 @@ impl PluginManager {
             f_ref.request_refresh();
         });
 
+        // Audio mixer host API
+        let a_read = audio.clone();
+        engine.register_fn("audio_status", move || -> Map {
+            let snap = a_read.snapshot();
+            let mut out = Map::new();
+            out.insert("master_volume".into(), Dynamic::from(snap.master_volume as f64));
+            out.insert("master_muted".into(), Dynamic::from(snap.master_muted));
+            out.insert("mic_available".into(), Dynamic::from(snap.mic_available));
+            out.insert("mic_muted".into(), Dynamic::from(snap.mic_muted));
+            out.insert("mic_name".into(), Dynamic::from(snap.mic_name));
+            let outs: Array = snap
+                .outputs
+                .iter()
+                .map(|o| {
+                    let mut m = Map::new();
+                    m.insert("id".into(), Dynamic::from(o.id.clone()));
+                    m.insert("name".into(), Dynamic::from(o.name.clone()));
+                    m.insert("active".into(), Dynamic::from(o.active));
+                    Dynamic::from(m)
+                })
+                .collect();
+            out.insert("outputs".into(), Dynamic::from(outs));
+            out
+        });
+        let a_cmd = audio.clone();
+        engine.register_fn("audio_toggle_mic", move || {
+            a_cmd.send(AudioCommand::ToggleMicMute);
+        });
+        let a_cmd2 = audio.clone();
+        engine.register_fn("audio_toggle_master", move || {
+            a_cmd2.send(AudioCommand::ToggleMasterMute);
+        });
+        let a_cmd3 = audio.clone();
+        engine.register_fn("audio_step_volume", move |delta: f64| {
+            a_cmd3.send(AudioCommand::StepMasterVolume(delta as f32));
+        });
+        let a_cmd4 = audio.clone();
+        engine.register_fn("audio_set_output", move |id: String| {
+            a_cmd4.send(AudioCommand::SetOutputDevice(id));
+        });
+
+        // Clipboard history host API
+        let c_read = clipboard.clone();
+        engine.register_fn("clipboard_status", move || -> Map {
+            let snap = c_read.snapshot();
+            let mut out = Map::new();
+            out.insert(
+                "copied_id".into(),
+                Dynamic::from(snap.copied_id.map(|v| v as i64).unwrap_or(-1)),
+            );
+            let items: Array = snap
+                .items
+                .iter()
+                .map(|e| {
+                    let mut m = Map::new();
+                    m.insert("id".into(), Dynamic::from(e.id as i64));
+                    m.insert("preview".into(), Dynamic::from(e.preview.clone()));
+                    m.insert("time_label".into(), Dynamic::from(e.time_label.clone()));
+                    m.insert("pinned".into(), Dynamic::from(e.pinned));
+                    Dynamic::from(m)
+                })
+                .collect();
+            out.insert("items".into(), Dynamic::from(items));
+            out
+        });
+        let c_copy = clipboard.clone();
+        engine.register_fn("clipboard_copy", move |id: i64| {
+            if id > 0 {
+                c_copy.copy_entry(id as u64);
+            }
+        });
+        let c_pin = clipboard.clone();
+        engine.register_fn("clipboard_toggle_pin", move |id: i64| {
+            if id > 0 {
+                c_pin.toggle_pin(id as u64);
+            }
+        });
+        let c_clr = clipboard.clone();
+        engine.register_fn("clipboard_clear", move || {
+            c_clr.clear_unpinned();
+        });
+
+        // Ping monitor host API
+        let pg_read = ping.clone();
+        engine.register_fn("ping_status", move || -> Map {
+            let snap = pg_read.snapshot();
+            let mut out = Map::new();
+            out.insert("target_id".into(), Dynamic::from(snap.target_id));
+            out.insert("target_label".into(), Dynamic::from(snap.target_label));
+            out.insert("running".into(), Dynamic::from(snap.running));
+            out.insert(
+                "current_ms".into(),
+                Dynamic::from(snap.current_ms.map(|v| v as i64).unwrap_or(-1)),
+            );
+            out.insert("avg_ms".into(), Dynamic::from(snap.avg_ms as i64));
+            out.insert("jitter_ms".into(), Dynamic::from(snap.jitter_ms as i64));
+            out.insert("loss_pct".into(), Dynamic::from(snap.loss_pct as f64));
+            let hist: Array = snap
+                .history
+                .iter()
+                .map(|v| Dynamic::from(*v as f64))
+                .collect();
+            out.insert("history".into(), Dynamic::from(hist));
+            out
+        });
+        let pg_t = ping.clone();
+        engine.register_fn("ping_set_target", move |id: String| {
+            pg_t.set_target(&id);
+        });
+        let pg_r = ping.clone();
+        engine.register_fn("ping_toggle", move || {
+            pg_r.toggle_running();
+        });
+
+        // Markets host API
+        let mk_read = markets.clone();
+        engine.register_fn("markets_status", move || -> Map {
+            let snap = mk_read.snapshot();
+            let mut out = Map::new();
+            out.insert("loading".into(), Dynamic::from(snap.loading));
+            out.insert("error".into(), Dynamic::from(snap.error.unwrap_or_default()));
+            let items: Array = snap
+                .quotes
+                .iter()
+                .map(|q| {
+                    let mut m = Map::new();
+                    m.insert("id".into(), Dynamic::from(q.id.clone()));
+                    m.insert("category".into(), Dynamic::from(q.category.clone()));
+                    m.insert("symbol".into(), Dynamic::from(q.symbol.clone()));
+                    m.insert("name".into(), Dynamic::from(q.name.clone()));
+                    m.insert("price".into(), Dynamic::from(q.price_text.clone()));
+                    m.insert("change_pct".into(), Dynamic::from(q.change_pct));
+                    Dynamic::from(m)
+                })
+                .collect();
+            out.insert("quotes".into(), Dynamic::from(items));
+            out
+        });
+        let mk_ref = markets.clone();
+        engine.register_fn("markets_refresh", move || {
+            mk_ref.request_refresh();
+        });
+
+        // Steam tracker host API
+        let st_read = steam.clone();
+        engine.register_fn("steam_status", move || -> Map {
+            let snap = st_read.snapshot();
+            let mut out = Map::new();
+            out.insert("installed".into(), Dynamic::from(snap.installed));
+            let items: Array = snap
+                .games
+                .iter()
+                .map(|g| {
+                    let mut m = Map::new();
+                    m.insert("appid".into(), Dynamic::from(g.appid.clone()));
+                    m.insert("name".into(), Dynamic::from(g.name.clone()));
+                    m.insert("downloading".into(), Dynamic::from(g.downloading));
+                    m.insert("progress".into(), Dynamic::from(g.progress as f64));
+                    m.insert("detail".into(), Dynamic::from(g.detail.clone()));
+                    Dynamic::from(m)
+                })
+                .collect();
+            out.insert("games".into(), Dynamic::from(items));
+            out
+        });
+
+        // Timer & Stopwatch host API
+        let tm_read = timer.clone();
+        engine.register_fn("timer_status", move || -> Map {
+            let snap = tm_read.snapshot();
+            let mut out = Map::new();
+            out.insert(
+                "is_stopwatch".into(),
+                Dynamic::from(snap.mode == TimerMode::Stopwatch),
+            );
+            out.insert("running".into(), Dynamic::from(snap.running));
+            out.insert("display_text".into(), Dynamic::from(snap.display_text));
+            out.insert("progress".into(), Dynamic::from(snap.progress as f64));
+            out.insert("preset_mins".into(), Dynamic::from(snap.preset_mins as i64));
+            out.insert("lap_text".into(), Dynamic::from(snap.lap_text));
+            out.insert("finished".into(), Dynamic::from(snap.finished));
+            out
+        });
+        let tm_m = timer.clone();
+        engine.register_fn("timer_set_mode", move |sw: bool| tm_m.set_mode(sw));
+        let tm_p = timer.clone();
+        engine.register_fn("timer_preset", move |mins: i64| {
+            tm_p.set_preset_mins(mins.max(1) as u32);
+        });
+        let tm_a = timer.clone();
+        engine.register_fn("timer_add_min", move || tm_a.add_minute());
+        let tm_t = timer.clone();
+        engine.register_fn("timer_toggle", move || tm_t.toggle_run());
+        let tm_r = timer.clone();
+        engine.register_fn("timer_reset", move || tm_r.reset());
+        let tm_l = timer.clone();
+        engine.register_fn("timer_lap", move || tm_l.lap());
+
+        // Translate host API
+        let tr_read = translate.clone();
+        engine.register_fn("translate_status", move || -> Map {
+            let snap = tr_read.snapshot();
+            let mut out = Map::new();
+            out.insert("direction".into(), Dynamic::from(snap.direction));
+            out.insert("source_text".into(), Dynamic::from(snap.source_text));
+            out.insert("translated_text".into(), Dynamic::from(snap.translated_text));
+            out.insert("detected_lang".into(), Dynamic::from(snap.detected_lang));
+            out.insert("loading".into(), Dynamic::from(snap.loading));
+            out.insert("copied_flash".into(), Dynamic::from(snap.copied_flash));
+            out.insert("error".into(), Dynamic::from(snap.error));
+            out
+        });
+        let tr_d = translate.clone();
+        engine.register_fn("translate_toggle_dir", move || tr_d.toggle_direction());
+        let tr_c = translate.clone();
+        engine.register_fn("translate_copy", move || tr_c.copy_translation());
+
+        // Color picker host API
+        let cp_read = colorpicker.clone();
+        engine.register_fn("colorpicker_status", move || -> Map {
+            let snap = cp_read.snapshot();
+            let mut out = Map::new();
+            out.insert("has_color".into(), Dynamic::from(snap.current.is_some()));
+            out.insert(
+                "hex".into(),
+                Dynamic::from(snap.current.as_ref().map(|c| c.hex.clone()).unwrap_or_default()),
+            );
+            out.insert(
+                "rgb_css".into(),
+                Dynamic::from(
+                    snap.current
+                        .as_ref()
+                        .map(|c| c.rgb_css.clone())
+                        .unwrap_or_default(),
+                ),
+            );
+            out.insert("copied_label".into(), Dynamic::from(snap.copied_label));
+            let hist: Array = snap
+                .history
+                .iter()
+                .map(|c| Dynamic::from(c.hex.clone()))
+                .collect();
+            out.insert("history".into(), Dynamic::from(hist));
+            out
+        });
+        let cp_h = colorpicker.clone();
+        engine.register_fn("colorpicker_copy_hex", move || cp_h.copy_hex());
+        let cp_r = colorpicker.clone();
+        engine.register_fn("colorpicker_copy_rgb", move || cp_r.copy_rgb());
+        let cp_s = colorpicker.clone();
+        engine.register_fn("colorpicker_select", move |idx: i64| {
+            if idx >= 0 {
+                cp_s.select_history(idx as usize);
+            }
+        });
+
         Self {
             engine,
             plugins: Vec::new(),
             active_index: 0,
             peripherals,
             fixtures,
+            audio,
+            clipboard,
+            ping,
+            markets,
+            steam,
+            timer,
+            translate,
+            colorpicker,
         }
     }
 
@@ -202,8 +517,12 @@ impl PluginManager {
         }
     }
 
-    pub fn reload(&mut self, disabled_ids: &[String]) {
+    pub fn reload(&mut self, disabled_ids: &[String], order: &[String]) {
         Self::ensure_builtin_plugins();
+        let prev_active_id = self
+            .plugins
+            .get(self.active_index)
+            .map(|p| p.manifest.id.clone());
         self.plugins.clear();
         let mut seen_ids = HashSet::new();
 
@@ -220,6 +539,9 @@ impl PluginManager {
                     continue;
                 }
                 if let Some(plugin) = self.load_from_dir(&path, disabled_ids) {
+                    if CONTROL_CENTER_NATIVE_IDS.contains(&plugin.manifest.id.as_str()) {
+                        continue;
+                    }
                     if seen_ids.insert(plugin.manifest.id.clone()) {
                         self.plugins.push(plugin);
                     }
@@ -227,8 +549,25 @@ impl PluginManager {
             }
         }
 
-        self.plugins
-            .sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
+        self.plugins.sort_by(|a, b| {
+            let pos_a = order
+                .iter()
+                .position(|id| id == &a.manifest.id)
+                .unwrap_or(usize::MAX);
+            let pos_b = order
+                .iter()
+                .position(|id| id == &b.manifest.id)
+                .unwrap_or(usize::MAX);
+            pos_a
+                .cmp(&pos_b)
+                .then_with(|| a.manifest.name.cmp(&b.manifest.name))
+        });
+
+        if let Some(prev_id) = prev_active_id {
+            if let Some(new_idx) = self.plugins.iter().position(|p| p.manifest.id == prev_id) {
+                self.active_index = new_idx;
+            }
+        }
         if self.active_index >= self.plugins.len() {
             self.active_index = 0;
         }
@@ -371,6 +710,27 @@ impl PluginManager {
         }
     }
 
+    pub fn force_tick_all(&mut self) {
+        for idx in 0..self.plugins.len() {
+            if !self.plugins[idx].enabled {
+                continue;
+            }
+            let mut scope = Scope::new();
+            if let Ok(val) = self.engine.call_fn::<Dynamic>(
+                &mut scope,
+                &self.plugins[idx].ast,
+                "tick",
+                (self.plugins[idx].state.clone(),),
+            ) {
+                if let Some(m) = val.try_cast::<Map>() {
+                    self.plugins[idx].state = m;
+                    self.plugins[idx].tree =
+                        self.eval_render(&self.plugins[idx].ast, &self.plugins[idx].state);
+                }
+            }
+        }
+    }
+
     pub fn active_pill_badge(&self) -> Option<&str> {
         self.plugins
             .iter()
@@ -419,8 +779,22 @@ mod tests {
         let mut mgr = PluginManager::new(
             PeripheralsHandle::start(true, true, true, true),
             FixturesHandle::from_snapshot(sample_snap),
+            AudioHandle::mock(),
+            ClipboardHandle::mock(),
+            PingHandle::mock(),
+            MarketsHandle::mock(),
+            SteamHandle::mock(),
+            TimerHandle::new(),
+            TranslateHandle::mock(),
+            ColorPickerHandle::mock(),
         );
-        mgr.reload(&[]);
+        mgr.reload(
+            &[],
+            &["match-fixtures".to_string(), "market-ticker".to_string()],
+        );
+        assert_eq!(mgr.plugins[0].manifest.id, "match-fixtures");
+        assert_eq!(mgr.plugins[1].manifest.id, "market-ticker");
+        assert!(!mgr.plugins.iter().any(|p| p.manifest.id == "audio-mixer"));
         for p in &mgr.plugins {
             println!(
                 "PLUGIN id={} enabled={} nodes={} err={:?}",
@@ -457,6 +831,26 @@ mod tests {
             fx.tree.nodes[0],
             ui::PluginNode::MatchCards { .. }
         ));
+
+        for id in [
+            "battery-devices",
+            "match-fixtures",
+            "market-ticker",
+            "steam-tracker",
+            "quick-translate",
+        ] {
+            let p = mgr
+                .plugins
+                .iter()
+                .find(|p| p.manifest.id == id)
+                .unwrap_or_else(|| panic!("plugin {id} should load"));
+            assert!(p.enabled, "plugin {id} should be enabled");
+            assert!(
+                !p.tree.nodes.is_empty(),
+                "plugin {id} should render nodes, err={:?}",
+                p.last_error
+            );
+        }
 
         for (id, manifest_raw, script_raw) in BUILTIN_PLUGINS {
             let m: PluginManifest =
