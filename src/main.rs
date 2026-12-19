@@ -57,8 +57,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_VREDRAW, GWL_EXSTYLE, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MSG,
     PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE,
     SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_APP, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -69,6 +69,8 @@ const WM_APP_SETTINGS_UPDATE: u32 = WM_APP + 2;
 const WM_APP_FIXTURES_READY: u32 = WM_APP + 3;
 const WM_APP_SHOW_INSTANCE: u32 = WM_APP + 4;
 const WM_APP_PLUGINS_READY: u32 = WM_APP + 5;
+const WM_APP_UPDATER_EVENT: u32 = WM_APP + 6;
+const WM_APP_QC_DATA: u32 = WM_APP + 7;
 
 struct SingleInstanceGuard(HANDLE);
 
@@ -125,6 +127,8 @@ struct AppState {
     providers: Providers,
     plugins: PluginManager,
     quick_controls: providers::quick_controls::QuickControlsHandle,
+    updater: providers::updater::UpdaterHandle,
+    single_instance: Option<SingleInstanceGuard>,
     qc_section: usize,
     audio_dropdown_open: bool,
     dragging: Option<ActiveDrag>,
@@ -213,7 +217,9 @@ fn enumerate_monitors() -> Vec<RECT> {
 }
 
 fn main() {
-    let Some(_instance_guard) = acquire_single_instance() else {
+    providers::updater::cleanup_old_binary();
+
+    let Some(instance_guard) = acquire_single_instance() else {
         return;
     };
 
@@ -319,10 +325,18 @@ fn main() {
                 LPARAM(0),
             );
         });
+        let notify_qc: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = PostMessageW(
+                HWND(hwnd_raw as *mut _),
+                WM_APP_QC_DATA,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        });
         let fixtures = providers::fixtures::FixturesHandle::start(Some(notify_fixtures));
-        let audio = providers::audio::AudioHandle::start(Some(notify_plugins.clone()));
-        let clipboard = providers::clipboard::ClipboardHandle::start(Some(notify_plugins.clone()));
-        let ping = providers::ping::PingHandle::start(Some(notify_plugins.clone()));
+        let audio = providers::audio::AudioHandle::start(Some(notify_qc.clone()));
+        let clipboard = providers::clipboard::ClipboardHandle::start(Some(notify_qc.clone()));
+        let ping = providers::ping::PingHandle::start(Some(notify_qc));
         let markets = providers::markets::MarketsHandle::start(Some(notify_plugins.clone()));
         let steam = providers::steam::SteamHandle::start(Some(notify_plugins.clone()));
         let timer = providers::timer::TimerHandle::new();
@@ -381,6 +395,50 @@ fn main() {
             },
         )));
 
+        let hwnd_upd_raw = hwnd.0 as isize;
+        let notif_for_upd = providers.notifications.clone();
+        let upd_title = i18n.t("upd_notif_title").to_string();
+        let updater = providers::updater::UpdaterHandle::start(
+            Some(Arc::new(move || {
+                let _ = PostMessageW(
+                    HWND(hwnd_upd_raw as *mut _),
+                    WM_APP_UPDATER_EVENT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            })),
+            Some(Arc::new(move |rel| {
+                let mut n = notif_for_upd.lock().unwrap_or_else(|e| e.into_inner());
+                let body = if rel.notes_preview.is_empty() {
+                    "Ayarlar > Hakkında bölümünden tek tıkla güncelleyin.".to_string()
+                } else {
+                    rel.notes_preview
+                };
+                n.push_local_notification(
+                    "Dinamik Ada",
+                    format!("{upd_title} — {}", rel.tag),
+                    body,
+                );
+                let _ = PostMessageW(
+                    HWND(hwnd_upd_raw as *mut _),
+                    WM_APP_REDRAW,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            })),
+        );
+
+        if cfg.auto_check_updates {
+            let upd_boot = updater.clone();
+            std::thread::Builder::new()
+                .name("updater-boot-delay".into())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_secs(8));
+                    upd_boot.check_now(true);
+                })
+                .ok();
+        }
+
         let initial_notch = cfg.display_mode == DisplayMode::TeardropNotch;
         let mut state = Box::new(AppState {
             hwnd,
@@ -393,6 +451,8 @@ fn main() {
             providers,
             plugins,
             quick_controls,
+            updater,
+            single_instance: Some(instance_guard),
             qc_section: 0,
             audio_dropdown_open: false,
             dragging: None,
@@ -553,6 +613,11 @@ impl AppState {
     fn reposition_to_monitor(&mut self) {
         self.monitors = enumerate_monitors();
         let mon = self.active_monitor_rect();
+        let new_dpi = unsafe { GetDpiForWindow(self.hwnd).max(96) as f32 / 96.0 };
+        let dpi_changed = (new_dpi - self.dpi_scale).abs() > 0.01;
+        if dpi_changed {
+            self.dpi_scale = new_dpi;
+        }
         let phys_w = (CANVAS_W_DIP * self.dpi_scale).round() as i32;
         let phys_h = (CANVAS_H_DIP * self.dpi_scale).round() as i32;
         let px = mon.left + ((mon.right - mon.left) - phys_w) / 2;
@@ -566,6 +631,11 @@ impl AppState {
                 phys_h,
                 SWP_NOACTIVATE,
             );
+        }
+        if dpi_changed {
+            let _ = self
+                .renderer
+                .resize(phys_w as u32, phys_h as u32, self.dpi_scale);
         }
     }
 
@@ -794,6 +864,9 @@ impl AppState {
                 self.occlusion = new_occ;
                 if new_occ == WindowOcclusion::Fullscreen {
                     self.expanded = false;
+                    self.audio_dropdown_open = false;
+                    self.hover_pos = None;
+                    self.last_hovered_hit = None;
                     self.hover_enter_since = None;
                     self.hover_leave_since = None;
                 }
@@ -801,11 +874,15 @@ impl AppState {
             }
         }
 
-        // Keep Ping ICMP worker awake ONLY while the user is actually viewing Control Center -> Ping
+        // Keep Ping & Translate workers awake ONLY while the user is actually viewing their panel
         let ping_visible = self.expanded
             && self.active_tab == IslandTab::ControlCenter
             && self.qc_section == 2;
         self.plugins.ping.set_visible(ping_visible);
+        let translate_visible = self.expanded
+            && self.active_tab == IslandTab::Plugins
+            && self.plugins.active_plugin_id() == Some("quick-translate");
+        self.plugins.translate.set_visible(translate_visible);
 
         // 1. Check notification peek arrival
         {
@@ -829,9 +906,12 @@ impl AppState {
             }
         }
 
-        // 2. Top-center mouse hover detection (zero global hook needed!)
+        // 2. Top-center mouse hover detection (zero global hook needed; skipped while fully hidden)
         let mut pt = POINT::default();
-        if unsafe { GetCursorPos(&mut pt).is_ok() } {
+        if !self.manually_hidden
+            && !self.is_fullscreen_blocked()
+            && unsafe { GetCursorPos(&mut pt).is_ok() }
+        {
             let mon = self.active_monitor_rect();
             let phys_w = (CANVAS_W_DIP * self.dpi_scale).round() as i32;
             let win_left = mon.left + ((mon.right - mon.left) - phys_w) / 2;
@@ -884,7 +964,12 @@ impl AppState {
                             >= Duration::from_millis(self.cfg.hover_open_delay_ms as u64)
                         {
                             if self.cfg.smart_default_tab {
-                                let has_media = self.providers.media.lock().unwrap().has_session;
+                                let has_media = self
+                                    .providers
+                                    .media
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .has_session;
                                 self.active_tab = self.cfg.resolve_default_tab(has_media);
                             }
                             self.expanded = true;
@@ -903,8 +988,10 @@ impl AppState {
                         >= Duration::from_millis(self.cfg.hover_close_delay_ms as u64)
                     {
                         self.expanded = false;
+                        self.audio_dropdown_open = false;
                         self.hover_leave_since = None;
                         self.hover_pos = None;
+                        self.last_hovered_hit = None;
                         self.sync_targets();
                     }
                 }
@@ -958,21 +1045,31 @@ impl AppState {
                 self.providers
                     .notifications
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .push_local_notification("Zamanlayıcı", "Süre Doldu", msg);
                 self.plugins.force_tick_plugin("quick-timer");
+                needs_redraw = true;
+            }
+            if self.expanded
+                && self.active_tab == IslandTab::ControlCenter
+                && self.qc_section == 3
+                && self.plugins.timer.is_running()
+            {
                 needs_redraw = true;
             }
             if self.cfg.peripherals_enabled {
                 let p_snap = self.plugins.peripherals.snapshot();
                 let alerts = self.battery_alerts.check(&p_snap);
                 if !alerts.is_empty() {
-                    let mut n = self.providers.notifications.lock().unwrap();
+                    let mut n = self
+                        .providers
+                        .notifications
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
                     for a in alerts {
                         let (title, body) = match a.threshold {
                             10 => (
-                                format!("{} — Kritik Pil (% {})", a.device_name, a.battery)
-                                    .replace("% ", "%"),
+                                format!("{} — Kritik Pil (%{})", a.device_name, a.battery),
                                 "Şarj çok düşük, en kısa sürede şarja takın.",
                             ),
                             20 => (
@@ -989,17 +1086,20 @@ impl AppState {
                     needs_redraw = true;
                 }
             }
-            if visible {
+            let clock_visible = visible && (self.expanded || !self.docked_notch);
+            if clock_visible {
                 let now_local = Local::now();
                 let time_str = if self.cfg.show_seconds {
                     now_local.format("%H:%M:%S").to_string()
                 } else {
                     now_local.format("%H:%M").to_string()
                 };
+                let time_changed = time_str != self.anim.clock_curr;
                 if self.anim.update_clock(time_str, self.cfg.smooth_metrics) {
                     trigger_anim = true;
+                } else if time_changed {
+                    needs_redraw = true;
                 }
-                needs_redraw = true; // Keep live clock accurate
             }
             if trigger_anim {
                 self.start_anim();
@@ -1051,32 +1151,41 @@ impl AppState {
         if !self.lyrics_mode && !(self.expanded && self.active_tab == IslandTab::Media) {
             return;
         }
-        let (has_session, title, artist, source_app, duration_secs) = {
-            let m = self.providers.media.lock().unwrap();
-            (
-                m.has_session,
-                m.title.clone(),
-                m.artist.clone(),
-                m.source_app.clone(),
-                m.duration_secs,
-            )
-        };
-        if !has_session {
-            return;
-        }
-        let key = format!("{title}|{artist}|{source_app}");
-        if force_retry || key != self.last_lyrics_track_key {
-            self.last_lyrics_track_key = key.clone();
-            self.anim.lyrics_scroll.snap(0.0);
-            let _ = self.providers.lyrics_tx.send(providers::lyrics::LyricsRequest {
+        // Fast zero-allocation track-key check before cloning strings
+        let req = {
+            let m = self
+                .providers
+                .media
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !m.has_session {
+                return;
+            }
+            let same_key = !force_retry
+                && self.last_lyrics_track_key.len()
+                    == m.title.len() + m.artist.len() + m.source_app.len() + 2
+                && self.last_lyrics_track_key.starts_with(&m.title)
+                && self.last_lyrics_track_key[m.title.len()..].starts_with('|')
+                && self.last_lyrics_track_key[m.title.len() + 1..].starts_with(&m.artist)
+                && self.last_lyrics_track_key[m.title.len() + 1 + m.artist.len()..]
+                    .starts_with('|')
+                && self.last_lyrics_track_key[m.title.len() + 2 + m.artist.len()..] == m.source_app;
+            if same_key {
+                return;
+            }
+            let key = format!("{}|{}|{}", m.title, m.artist, m.source_app);
+            providers::lyrics::LyricsRequest {
                 track_key: key,
-                title,
-                artist,
-                source_app,
-                duration_secs,
+                title: m.title.clone(),
+                artist: m.artist.clone(),
+                source_app: m.source_app.clone(),
+                duration_secs: m.duration_secs,
                 force_retry,
-            });
-        }
+            }
+        };
+        self.last_lyrics_track_key = req.track_key.clone();
+        self.anim.lyrics_scroll.snap(0.0);
+        let _ = self.providers.lyrics_tx.send(req);
     }
 
     fn anim_tick(&mut self) {
@@ -1130,8 +1239,8 @@ impl AppState {
         if media.thumbnail_version != self.cached_thumb_version {
             self.cached_thumb_version = media.thumbnail_version;
             if let Some((bmp, col)) = new_thumb_bytes
-                .as_deref()
-                .and_then(|bytes| self.renderer.decode_bitmap_with_accent(bytes))
+                .as_ref()
+                .and_then(|bytes| self.renderer.decode_bitmap_with_accent(bytes.as_slice()))
             {
                 self.cached_thumb = Some(bmp);
                 self.cached_thumb_color = Some(col);
@@ -1141,31 +1250,49 @@ impl AppState {
             }
         }
 
-        let weather = self
-            .providers
-            .weather
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let notifications = self
-            .providers
-            .notifications
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let lyrics = self
-            .providers
-            .lyrics
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let quick_controls_snap = self.quick_controls.snapshot();
-
-        let palette = self.cfg.palette();
+        let need_weather = !self.expanded
+            || matches!(self.active_tab, IslandTab::Overview | IslandTab::Weather);
+        let weather = if need_weather {
+            self.providers
+                .weather
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            providers::weather::WeatherSnapshot::default()
+        };
         let show_peek = self
             .peek_until
             .map(|t| Instant::now() < t)
             .unwrap_or(false);
+        let need_notifs = show_peek
+            || (self.expanded && self.active_tab == IslandTab::Notifications);
+        let notifications = if need_notifs {
+            self.providers
+                .notifications
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            providers::notifications::NotificationsSnapshot::default()
+        };
+        let need_lyrics = self.expanded && self.active_tab == IslandTab::Media;
+        let lyrics = if need_lyrics {
+            self.providers
+                .lyrics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            providers::lyrics::LyricsSnapshot::default()
+        };
+        let quick_controls_snap = if self.expanded && self.active_tab == IslandTab::ControlCenter {
+            self.quick_controls.snapshot()
+        } else {
+            providers::quick_controls::QuickControlsSnapshot::default()
+        };
+
+        let palette = self.cfg.palette();
 
         let ctx = ViewContext {
             cfg: &self.cfg,
@@ -1238,7 +1365,12 @@ impl AppState {
                 self.active_tab = IslandTab::Notifications;
                 self.peek_until = None;
             } else if self.cfg.smart_default_tab {
-                let has_media = self.providers.media.lock().unwrap().has_session;
+                let has_media = self
+                    .providers
+                    .media
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .has_session;
                 self.active_tab = self.cfg.resolve_default_tab(has_media);
             }
             self.notch_hovered = false;
@@ -1260,15 +1392,15 @@ impl AppState {
             UiAction::SelectTab(tab) => {
                 self.audio_dropdown_open = false;
                 if tab != self.active_tab {
-                    let old_idx = self
-                        .cfg
-                        .enabled_tabs
+                    let mut visible_tabs = self.cfg.enabled_tabs.clone();
+                    if !visible_tabs.contains(&IslandTab::ControlCenter) {
+                        visible_tabs.push(IslandTab::ControlCenter);
+                    }
+                    let old_idx = visible_tabs
                         .iter()
                         .position(|t| *t == self.active_tab)
                         .unwrap_or(0);
-                    let new_idx = self
-                        .cfg
-                        .enabled_tabs
+                    let new_idx = visible_tabs
                         .iter()
                         .position(|t| *t == tab)
                         .unwrap_or(0);
@@ -1282,6 +1414,8 @@ impl AppState {
             UiAction::HideIsland => {
                 self.manually_hidden = true;
                 self.expanded = false;
+                self.audio_dropdown_open = false;
+                self.last_hovered_hit = None;
                 self.docked_notch = false;
                 self.notch_hovered = false;
                 self.hover_enter_since = None;
@@ -1326,7 +1460,12 @@ impl AppState {
             }
             UiAction::MediaSeekBar { left, width } => {
                 let ratio = ((x - left) / width.max(1.0)).clamp(0.0, 1.0) as f64;
-                let dur = self.providers.media.lock().unwrap().duration_secs;
+                let dur = self
+                    .providers
+                    .media
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .duration_secs;
                 if dur > 0.1 {
                     let _ = self
                         .providers
@@ -1341,7 +1480,12 @@ impl AppState {
             UiAction::MediaSeekToSecs(secs) => {
                 self.lyrics_manual_scroll_until = None;
                 let _ = self.providers.media_tx.send(MediaCommand::SeekTo(secs));
-                let active_idx = self.providers.lyrics.lock().unwrap().active_index(secs);
+                let active_idx = self
+                    .providers
+                    .lyrics
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_index(secs);
                 if let Some(idx) = active_idx {
                     self.anim.lyrics_scroll.set_target(idx as f32);
                     self.start_anim();
@@ -1354,8 +1498,19 @@ impl AppState {
                     .set_target(if self.lyrics_mode { 1.0 } else { 0.0 });
                 if self.lyrics_mode {
                     self.sync_lyrics_request(false);
-                    let live_pos = self.providers.media.lock().unwrap().live_position_secs();
-                    if let Some(idx) = self.providers.lyrics.lock().unwrap().active_index(live_pos) {
+                    let live_pos = self
+                        .providers
+                        .media
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .live_position_secs();
+                    if let Some(idx) = self
+                        .providers
+                        .lyrics
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .active_index(live_pos)
+                    {
                         self.anim.lyrics_scroll.snap(idx as f32);
                     }
                 }
@@ -1390,6 +1545,7 @@ impl AppState {
             UiAction::NotificationsClear => {
                 self.providers.clear_notifications();
                 self.notif_scroll = 0;
+                self.peek_until = None;
                 self.dirty = true;
             }
             UiAction::PluginSelect(idx) => {
@@ -1705,7 +1861,13 @@ impl AppState {
             .unwrap_or(false);
 
         if in_body && self.active_tab == IslandTab::Media && self.lyrics_mode {
-            let line_count = self.providers.lyrics.lock().unwrap().lines.len();
+            let line_count = self
+                .providers
+                .lyrics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lines
+                .len();
             if line_count > 1 {
                 let next = (self.anim.lyrics_scroll.target + step as f32 * 1.5)
                     .clamp(0.0, (line_count - 1) as f32);
@@ -1725,7 +1887,13 @@ impl AppState {
         }
 
         if in_body && self.active_tab == IslandTab::Notifications {
-            let total = self.providers.notifications.lock().unwrap().items.len();
+            let total = self
+                .providers
+                .notifications
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .items
+                .len();
             let max_scroll = total.saturating_sub(2);
             self.notif_scroll = (self.notif_scroll as isize + step as isize)
                 .clamp(0, max_scroll as isize) as usize;
@@ -1844,9 +2012,10 @@ impl AppState {
         let shwnd = open_settings_window(
             self.cfg.clone(),
             &self.plugins,
+            self.updater.clone(),
             mon_count,
             Box::new(move |data| {
-                *pending.lock().unwrap() = Some(data);
+                *pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(data);
                 unsafe {
                     let _ = PostMessageW(
                         HWND(hwnd_raw as *mut _),
@@ -1861,7 +2030,12 @@ impl AppState {
     }
 
     fn apply_settings_update(&mut self) {
-        let Some(data) = self.pending_settings.lock().unwrap().take() else {
+        let Some(data) = self
+            .pending_settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
             return;
         };
         if data.closed {
@@ -1870,13 +2044,25 @@ impl AppState {
         let old_lang = self.cfg.language.clone();
         let old_mon = self.cfg.monitor_index;
         self.cfg = data.cfg;
+        self.anim.theme_dark_anim.set_target(
+            if self.cfg.color_mode == config::theme::ColorMode::Dark {
+                1.0
+            } else {
+                0.0
+            },
+        );
         if self.cfg.language != old_lang {
             self.i18n = I18n::load(&self.cfg.language);
         }
         let tab_allowed = self.cfg.enabled_tabs.contains(&self.active_tab)
             || self.active_tab == IslandTab::ControlCenter;
         if !tab_allowed {
-            let has_media = self.providers.media.lock().unwrap().has_session;
+            let has_media = self
+                .providers
+                .media
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_session;
             self.active_tab = self.cfg.resolve_default_tab(has_media);
         }
         if self.cfg.monitor_index != old_mon {
@@ -1961,11 +2147,36 @@ unsafe extern "system" fn island_wnd_proc(
             LRESULT(0)
         }
         WM_APP_PLUGINS_READY => {
-            state.plugins.force_tick_all();
-            state.dirty = true;
+            if state.expanded && state.active_tab == IslandTab::Plugins {
+                state.plugins.force_tick_active();
+                state.dirty = true;
+            }
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE => {
+        WM_APP_QC_DATA => {
+            if state.expanded
+                && matches!(
+                    state.active_tab,
+                    IslandTab::ControlCenter | IslandTab::Media
+                )
+            {
+                state.dirty = true;
+            }
+            LRESULT(0)
+        }
+        WM_APP_UPDATER_EVENT => {
+            if let providers::updater::UpdateState::ReadyToRestart { new_exe_path } =
+                state.updater.snapshot()
+            {
+                // Release single-instance mutex so the newly installed version starts cleanly
+                state.single_instance = None;
+                state.tray = None;
+                let _ = std::process::Command::new(&new_exe_path).spawn();
+                PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
             state.reposition_to_monitor();
             state.dirty = true;
             LRESULT(0)
@@ -1991,7 +2202,12 @@ unsafe extern "system" fn island_wnd_proc(
                     }
                     ActiveDrag::MediaSeek { left, width } => {
                         let ratio = ((x - left) / width.max(1.0)).clamp(0.0, 1.0) as f64;
-                        let dur = state.providers.media.lock().unwrap().duration_secs;
+                        let dur = state
+                            .providers
+                            .media
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .duration_secs;
                         if dur > 0.5 {
                             let _ = state
                                 .providers

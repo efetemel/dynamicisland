@@ -41,7 +41,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeLinear, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
@@ -140,7 +141,7 @@ impl D2DRenderer {
                 None,
             )?;
         }
-        let d3d_device = d3d_device.unwrap();
+        let d3d_device = d3d_device.ok_or_else(|| windows::core::Error::from_win32())?;
         let dxgi_device: IDXGIDevice = d3d_device.cast()?;
 
         let d2d_factory: ID2D1Factory1 =
@@ -292,24 +293,32 @@ impl D2DRenderer {
         }
     }
 
-    /// Ends draw and presents with VSync. Returns `true` if the D2D target was lost (`D2DERR_RECREATE_TARGET`).
+    /// Ends draw and presents with VSync. Returns `true` if the D2D/DXGI target was lost.
     pub fn end_draw(&self) -> bool {
         const D2DERR_RECREATE_TARGET_HR: i32 = 0x8899000Cu32 as i32;
+        const DXGI_ERROR_DEVICE_REMOVED_HR: i32 = 0x887A0005u32 as i32;
+        const DXGI_ERROR_DEVICE_RESET_HR: i32 = 0x887A0007u32 as i32;
         unsafe {
             let res = self.dc.EndDraw(None, None);
-            let _ = self.swap_chain.Present(1, Default::default());
+            let phr = self.swap_chain.Present(1, Default::default());
             matches!(res, Err(ref e) if e.code().0 == D2DERR_RECREATE_TARGET_HR)
+                || phr.0 == DXGI_ERROR_DEVICE_REMOVED_HR
+                || phr.0 == DXGI_ERROR_DEVICE_RESET_HR
         }
     }
 
     /// Presents without blocking for VSync (used when externally paced by DwmFlush).
-    /// Returns `true` if the D2D target was lost (`D2DERR_RECREATE_TARGET`).
+    /// Returns `true` if the D2D/DXGI target was lost.
     pub fn end_draw_immediate(&self) -> bool {
         const D2DERR_RECREATE_TARGET_HR: i32 = 0x8899000Cu32 as i32;
+        const DXGI_ERROR_DEVICE_REMOVED_HR: i32 = 0x887A0005u32 as i32;
+        const DXGI_ERROR_DEVICE_RESET_HR: i32 = 0x887A0007u32 as i32;
         unsafe {
             let res = self.dc.EndDraw(None, None);
-            let _ = self.swap_chain.Present(0, Default::default());
+            let phr = self.swap_chain.Present(0, Default::default());
             matches!(res, Err(ref e) if e.code().0 == D2DERR_RECREATE_TARGET_HR)
+                || phr.0 == DXGI_ERROR_DEVICE_REMOVED_HR
+                || phr.0 == DXGI_ERROR_DEVICE_RESET_HR
         }
     }
 
@@ -523,7 +532,7 @@ impl D2DRenderer {
                 )
                 .ok()?;
 
-            let dominant = extract_dominant_color(&converter);
+            let dominant = extract_dominant_color(&self.wic, &converter);
             let bmp = self.dc.CreateBitmapFromWicBitmap(&converter, None).ok()?;
             Some((bmp, dominant))
         }
@@ -645,6 +654,47 @@ impl D2DRenderer {
         }
     }
 
+    /// Stretch-to-fill rounded bitmap draw (1:1 UV mapping, ideal for SV/Hue color pickers).
+    pub fn draw_bitmap_stretch_rounded(&self, bmp: &ID2D1Bitmap1, dst: D2D_RECT_F, radius: f32) {
+        unsafe {
+            let size = bmp.GetSize();
+            let bw = size.width.max(1.0);
+            let bh = size.height.max(1.0);
+            let dw = (dst.right - dst.left).max(1.0);
+            let dh = (dst.bottom - dst.top).max(1.0);
+            let sx = dw / bw;
+            let sy = dh / bh;
+
+            let bmp_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+            };
+            let brush_props = D2D1_BRUSH_PROPERTIES {
+                opacity: 1.0,
+                transform: windows::Foundation::Numerics::Matrix3x2 {
+                    M11: sx,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: sy,
+                    M31: dst.left,
+                    M32: dst.top,
+                },
+            };
+            if let Ok(bbrush) = self
+                .dc
+                .CreateBitmapBrush(bmp, Some(&bmp_props), Some(&brush_props))
+            {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: dst,
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.dc.FillRoundedRectangle(&rr, &bbrush);
+            }
+        }
+    }
+
     /// Aspect-fit transparent bitmap draw with opacity (ideal for product PNGs).
     pub fn draw_bitmap_contain(&self, bmp: &ID2D1Bitmap1, dst: D2D_RECT_F, opacity: f32) {
         unsafe {
@@ -672,26 +722,40 @@ impl D2DRenderer {
 }
 
 fn extract_dominant_color(
+    wic: &IWICImagingFactory,
     converter: &windows::Win32::Graphics::Imaging::IWICFormatConverter,
 ) -> Color {
     unsafe {
-        let mut w = 0u32;
-        let mut h = 0u32;
-        if converter.GetSize(&mut w, &mut h).is_err() || w == 0 || h == 0 {
+        let mut orig_w = 0u32;
+        let mut orig_h = 0u32;
+        if converter.GetSize(&mut orig_w, &mut orig_h).is_err() || orig_w == 0 || orig_h == 0 {
             return Color::from_rgb(56, 169, 232);
         }
-        let stride = w * 4;
-        let total = (stride as usize).saturating_mul(h as usize);
-        if total == 0 || total > 32 * 1024 * 1024 {
-            return Color::from_rgb(56, 169, 232);
-        }
+        // Downscale to <= 32x32 via WIC so we only allocate ~4 KB instead of up to 32 MB
+        let sw = orig_w.min(32).max(1);
+        let sh = orig_h.min(32).max(1);
+        let stride = sw * 4;
+        let total = (stride as usize).saturating_mul(sh as usize);
         let mut buf = vec![0u8; total];
-        if converter.CopyPixels(std::ptr::null(), stride, &mut buf).is_err() {
+        let copied = if let Ok(scaler) = wic.CreateBitmapScaler() {
+            if scaler
+                .Initialize(converter, sw, sh, WICBitmapInterpolationModeLinear)
+                .is_ok()
+            {
+                scaler.CopyPixels(std::ptr::null(), stride, &mut buf).is_ok()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !copied {
             return Color::from_rgb(56, 169, 232);
         }
-
-        let step_x = (w / 24).max(1) as usize;
-        let step_y = (h / 24).max(1) as usize;
+        let w = sw;
+        let h = sh;
+        let step_x = 1usize;
+        let step_y = 1usize;
         let mut sum_r = 0.0f32;
         let mut sum_g = 0.0f32;
         let mut sum_b = 0.0f32;

@@ -259,8 +259,9 @@ pub fn render_island(r: &D2DRenderer, ctx: &ViewContext<'_>) -> (D2D_RECT_F, Vec
         );
     }
 
-    // Clip inner content cleanly during morph transitions (zero layer cost when settled)
-    let needs_clip = expand > 0.01 && expand < 0.99;
+    // Clip inner content cleanly during morph or tab-slide transitions (zero layer cost when settled)
+    let needs_clip = (expand > 0.01 && expand < 0.99)
+        || (expand >= 0.99 && ctx.anim.tab_anim.value < 0.99);
     let _clip = if needs_clip {
         r.push_rounded_clip(bounds, radius)
     } else {
@@ -274,6 +275,11 @@ pub fn render_island(r: &D2DRenderer, ctx: &ViewContext<'_>) -> (D2D_RECT_F, Vec
     if expand > 0.25 {
         let panel_alpha = ((expand - 0.25) / 0.75).clamp(0.0, 1.0) * vis;
         render_expanded_panel(r, ctx, bounds, panel_alpha, &mut hits);
+    } else if ctx.docked_notch && !ctx.show_notif_peek {
+        hits.push(HitBox {
+            rect: bounds,
+            action: UiAction::RestoreFromNotch,
+        });
     }
 
     if _clip.is_some() {
@@ -1214,13 +1220,19 @@ fn render_media_lyrics_mode(
     let play_r = rect(play_cx - 12.0, btn_y - 12.0, 24.0, 24.0);
     let next_r = rect(next_cx - 12.0, btn_y - 12.0, 24.0, 24.0);
 
+    let pill_tint = if dark_mode {
+        crate::config::theme::Color::from_rgba(255, 255, 255, 0.14 * alpha)
+    } else {
+        ctx.palette.surface_hover.mul_alpha(alpha)
+    };
+    let active_pill_tint = if dark_mode {
+        crate::config::theme::Color::from_rgba(255, 255, 255, 0.22 * alpha)
+    } else {
+        ctx.palette.surface_hover.mul_alpha(alpha)
+    };
+
     // Active Lyrics Mic icon (highlighted pill)
-    r.fill_circle(
-        mic_cx,
-        btn_y,
-        13.0,
-        crate::config::theme::Color::from_rgba(255, 255, 255, 0.22 * alpha),
-    );
+    r.fill_circle(mic_cx, btn_y, 13.0, active_pill_tint);
     icons::draw_lyrics_mic(r, mic_cx, btn_y, 13.0, white);
     hits.push(HitBox {
         rect: mic_r,
@@ -1228,7 +1240,7 @@ fn render_media_lyrics_mode(
     });
 
     if is_hovered(ctx.hover_pos, prev_r) {
-        r.fill_circle(prev_cx, btn_y, 12.0, crate::config::theme::Color::from_rgba(255, 255, 255, 0.14 * alpha));
+        r.fill_circle(prev_cx, btn_y, 12.0, pill_tint);
     }
     icons::draw_prev(r, prev_cx, btn_y, 9.5, white);
     hits.push(HitBox { rect: prev_r, action: UiAction::MediaPrev });
@@ -1256,7 +1268,7 @@ fn render_media_lyrics_mode(
     hits.push(HitBox { rect: play_r, action: UiAction::MediaPlayPause });
 
     if is_hovered(ctx.hover_pos, next_r) {
-        r.fill_circle(next_cx, btn_y, 12.0, crate::config::theme::Color::from_rgba(255, 255, 255, 0.14 * alpha));
+        r.fill_circle(next_cx, btn_y, 12.0, pill_tint);
     }
     icons::draw_next(r, next_cx, btn_y, 9.5, white);
     hits.push(HitBox { rect: next_r, action: UiAction::MediaNext });
@@ -1299,7 +1311,7 @@ fn render_media_lyrics_mode(
     r.fill_rounded_rect(
         rect(bar_x, bar_y, bar_w, 2.0),
         1.0,
-        crate::config::theme::Color::from_rgba(255, 255, 255, 0.18 * alpha),
+        ctx.palette.border.mul_alpha(alpha),
     );
     if ratio > 0.004 {
         r.fill_rounded_rect(
@@ -1309,7 +1321,7 @@ fn render_media_lyrics_mode(
         );
     }
     hits.push(HitBox {
-        rect: rect(bar_x, bar_y - 5.0, bar_w, 10.0),
+        rect: rect(bar_x, bar_y - 5.0, bar_w, 9.0),
         action: UiAction::MediaSeekBar {
             left: bar_x,
             width: bar_w,
@@ -1317,7 +1329,7 @@ fn render_media_lyrics_mode(
     });
 
     // 2. Spotify-Style Borderless Typography-First Lyrics Stage
-    let stage = rect(c.left + 4.0, bar_y + 4.0, w - 8.0, (c.bottom - bar_y - 8.0).max(60.0));
+    let stage = rect(c.left + 4.0, bar_y + 5.0, w - 8.0, (c.bottom - bar_y - 9.0).max(60.0));
     let stage_h = stage.bottom - stage.top;
 
     match ctx.lyrics.status {
@@ -1348,11 +1360,7 @@ fn render_media_lyrics_mode(
                 retry_w,
                 28.0,
             );
-            r.fill_rounded_rect(
-                retry_r,
-                8.0,
-                crate::config::theme::Color::from_rgba(255, 255, 255, 0.16 * alpha),
-            );
+            r.fill_rounded_rect(retry_r, 8.0, active_pill_tint);
             r.draw_text(
                 ctx.i18n.t("media_lyrics_retry"),
                 retry_r,
@@ -1399,22 +1407,22 @@ fn render_media_lyrics_mode(
             r.fill_rounded_rect(
                 rect(line_r.left - 8.0, line_r.top + 1.0, (line_r.right - line_r.left) + 16.0, row_h - 2.0),
                 9.0,
-                crate::config::theme::Color::from_rgba(255, 255, 255, 0.12 * alpha),
+                pill_tint,
             );
         }
 
-        // Pure Spotify typography hierarchy: crisp white active, softer past, gently fading upcoming
+        // Pure Spotify typography hierarchy: theme-aware primary/secondary text for both Dark & Light modes
         let line_alpha = if is_active {
             alpha
         } else if hov {
             alpha * 0.94
         } else if is_past {
-            alpha * (0.38 - dist * 0.08).clamp(0.14, 0.36)
+            alpha * (0.38 - dist * 0.08).clamp(0.16, 0.36)
         } else {
-            alpha * (0.62 - dist * 0.16).clamp(0.18, 0.58)
+            alpha * (0.62 - dist * 0.16).clamp(0.22, 0.58)
         };
 
-        let text_col = crate::config::theme::Color::from_rgba(255, 255, 255, line_alpha);
+        let text_col = ctx.palette.text_primary.with_alpha(line_alpha);
         let text_w = if hov {
             (line_r.right - line_r.left - 44.0).max(60.0)
         } else {
@@ -1437,7 +1445,7 @@ fn render_media_lyrics_mode(
                 &format_time(line.start_secs),
                 rect(line_r.right - 40.0, line_r.top, 40.0, row_h),
                 TextStyle::Micro,
-                crate::config::theme::Color::from_rgba(255, 255, 255, 0.68 * alpha),
+                ctx.palette.text_secondary.with_alpha(0.75 * alpha),
                 TextAlign::Right,
                 true,
             );
@@ -1464,7 +1472,7 @@ fn render_media_lyrics_mode(
             &ctx.lyrics.source_label,
             rect(c.right - 134.0, c.bottom - 18.0, 122.0, 14.0),
             TextStyle::Micro,
-            crate::config::theme::Color::from_rgba(255, 255, 255, 0.36 * alpha),
+            ctx.palette.text_secondary.with_alpha(0.48 * alpha),
             TextAlign::Right,
             true,
         );
@@ -3444,8 +3452,9 @@ fn render_tab_plugins(
             if fill_ratio > 0.01 {
                 let fw = (track_w * fill_ratio).max(8.0);
                 r.fill_rounded_rect(rect(track_left, track_y, fw, 8.0), 4.0, accent);
+                let max_knob = (track_w - 4.0).max(6.0);
                 r.fill_circle(
-                    track_left + fw.clamp(6.0, track_w - 4.0),
+                    track_left + fw.clamp(6.0, max_knob),
                     track_y + 4.0,
                     6.0,
                     crate::config::theme::Color::from_rgb(255, 255, 255).with_alpha(alpha),
@@ -4173,6 +4182,9 @@ fn render_tab_plugins(
                 PluginNode::TranslatePanel { .. } => {}
                 PluginNode::ColorPickerPanel { .. } => {}
                 PluginNode::Buttons(btns) => {
+                    if btns.is_empty() {
+                        continue;
+                    }
                     let gap = 8.0;
                     let bw = ((inner_w - gap * (btns.len() as f32 - 1.0)) / btns.len() as f32)
                         .clamp(70.0, 140.0);
@@ -4240,21 +4252,31 @@ fn draw_rolling_clock(
     alpha: f32,
 ) {
     let t = ctx.anim.clock_t.clamp(0.0, 1.0);
-    if !ctx.cfg.smooth_metrics
-        || t >= 0.999
-        || ctx.anim.clock_prev.len() != ctx.anim.clock_curr.len()
-        || ctx.anim.clock_curr != time_str
-    {
+    if !ctx.cfg.smooth_metrics {
         r.draw_text(time_str, bounds, TextStyle::HeroClock, fg, TextAlign::Left, true);
         return;
     }
 
+    let settled = t >= 0.999
+        || ctx.anim.clock_prev.len() != ctx.anim.clock_curr.len()
+        || ctx.anim.clock_curr != time_str;
     let inv = 1.0 - t;
     let eased = 1.0 - inv * inv * inv;
     let h = bounds.bottom - bounds.top;
 
+    // Consistent fixed-pitch character boxes in both settled & animating states prevents horizontal layout jump
     let mut x = bounds.left;
     let mut buf = [0u8; 4];
+    if settled {
+        for ch in time_str.chars() {
+            let cw = if ch == ':' { 11.0 } else { 20.5 };
+            let s = ch.encode_utf8(&mut buf);
+            r.draw_text(s, rect(x, bounds.top, cw, h), TextStyle::HeroClock, fg, TextAlign::Center, true);
+            x += cw;
+        }
+        return;
+    }
+
     for (old_ch, new_ch) in ctx.anim.clock_prev.chars().zip(ctx.anim.clock_curr.chars()) {
         let cw = if new_ch == ':' { 11.0 } else { 20.5 };
         if old_ch == new_ch {
@@ -4442,7 +4464,9 @@ fn draw_winui3_slider(
             fill_color,
         );
     }
-    let tx = (track_r.left + tw * ratio).clamp(track_r.left + thumb_r * 0.5, track_r.right - thumb_r * 0.5);
+    let min_x = track_r.left + thumb_r * 0.5;
+    let max_x = (track_r.right - thumb_r * 0.5).max(min_x);
+    let tx = (track_r.left + tw * ratio).clamp(min_x, max_x);
     // Crisp WinUI 3 circular white thumb with subtle shadow ring
     r.fill_circle(
         tx,
@@ -4558,7 +4582,7 @@ fn render_tab_control_center(
     let ic_cx = vol_card.left + 19.0;
     let ic_cy = vol_card.top + 17.0;
     r.fill_circle(ic_cx, ic_cy, 11.0, icon_badge_bg);
-    icons::draw_volume_icon(r, ic_cx, ic_cy, 12.5, audio.master_muted, fg);
+    icons::draw_volume_animated(r, ic_cx, ic_cy, 12.5, ctx.anim.vol_mute_anim.value, fg);
     r.draw_text(
         ctx.i18n.t("qc_volume"),
         rect(vol_card.left + 36.0, vol_card.top + 7.0, left_w - 82.0, 20.0),
@@ -4935,12 +4959,12 @@ fn render_tab_control_center(
         r.fill_rounded_rect(pop_r, 8.0, flyout_bg);
         r.stroke_rounded_rect(pop_r, 8.0, 1.0, border);
 
-        // Put dropdown hits at the front by replacing hits inside pop_r? `handle_click` checks in reverse or first-match;
-        // let's check: we push dropdown hits AFTER and handle_click iterates `hits.iter().rev()` or we can remove occluded hits!
+        // Mask all underlying hitboxes that overlap the open flyout (not just center-point containment)
         hits.retain(|hb| {
-            let cx = (hb.rect.left + hb.rect.right) * 0.5;
-            let cy = (hb.rect.top + hb.rect.bottom) * 0.5;
-            !(cx >= pop_r.left && cx <= pop_r.right && cy >= pop_r.top && cy <= pop_r.bottom)
+            !(hb.rect.left < pop_r.right
+                && hb.rect.right > pop_r.left
+                && hb.rect.top < pop_r.bottom
+                && hb.rect.bottom > pop_r.top)
         });
 
         for (i, dev) in audio.outputs.iter().take(max_items).enumerate() {
@@ -5508,7 +5532,14 @@ fn render_media_winui3_view(
     if is_hovered(ctx.hover_pos, mute_r) {
         r.fill_rounded_rect(mute_r, 5.0, surf_hov);
     }
-    icons::draw_volume_icon(r, ctrl_x + 10.0, vol_y, if has_lines { 12.5 } else { 13.5 }, audio.master_muted, dim);
+    icons::draw_volume_animated(
+        r,
+        ctrl_x + 10.0,
+        vol_y,
+        if has_lines { 12.5 } else { 13.5 },
+        ctx.anim.vol_mute_anim.value,
+        dim,
+    );
     hits.push(HitBox {
         rect: mute_r,
         action: UiAction::AudioToggleMute,
@@ -5626,7 +5657,9 @@ fn render_media_winui3_view(
         );
     }
     let thumb_w = if has_lines { 3.5 } else { 4.0 };
-    let thumb_x = (c.left + w * ratio).clamp(c.left + 2.0, c.right - 2.0);
+    let thumb_min = c.left + 2.0;
+    let thumb_max = (c.right - 2.0).max(thumb_min);
+    let thumb_x = (c.left + w * ratio).clamp(thumb_min, thumb_max);
     r.fill_rounded_rect(
         rect(thumb_x - thumb_w * 0.5, bar_y + bar_h * 0.5 - thumb_h * 0.5, thumb_w, thumb_h),
         thumb_w * 0.5,
@@ -5735,7 +5768,7 @@ fn render_media_winui3_view(
             true,
         );
     }
-    r.pop_clip();
+    r.pop_rect_clip();
 
     hits.push(HitBox {
         rect: stage,

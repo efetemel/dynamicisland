@@ -1,13 +1,15 @@
 use chrono::Local;
 use std::path::PathBuf;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, GENERIC_WRITE, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    GlobalFree, COLORREF, GENERIC_WRITE, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetDC, GetDIBits,
-    InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, StretchDIBits, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HBRUSH,
-    PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
+    DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, GetDC, GetDIBits, InvalidateRect,
+    ReleaseDC, SelectObject, SetBkMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
@@ -242,6 +244,7 @@ pub fn copy_to_clipboard(img: &CapturedImage) -> bool {
         };
         let ptr = GlobalLock(hmem) as *mut u8;
         if ptr.is_null() {
+            let _ = GlobalFree(hmem);
             return false;
         }
 
@@ -267,11 +270,15 @@ pub fn copy_to_clipboard(img: &CapturedImage) -> bool {
         let _ = GlobalUnlock(hmem);
 
         if OpenClipboard(None).is_err() {
+            let _ = GlobalFree(hmem);
             return false;
         }
         let _ = EmptyClipboard();
         let ok = SetClipboardData(CF_DIB, HANDLE(hmem.0)).is_ok();
         let _ = CloseClipboard();
+        if !ok {
+            let _ = GlobalFree(hmem);
+        }
         ok
     }
 }
@@ -369,7 +376,7 @@ pub fn select_region_interactive(
         let _ = InvalidateRect(hwnd, None, false);
 
         let mut msg = MSG::default();
-        while !state.done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while !state.done && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -545,11 +552,9 @@ unsafe extern "system" fn selector_wnd_proc(
                     let pill_bg = CreateSolidBrush(COLORREF(0x00161412));
                     let _ = FillRect(mem_dc, &pill_rc, pill_bg);
                     let _ = DeleteObject(pill_bg);
-                    let pen = CreatePen(PS_SOLID, 1, COLORREF(0x00E8A938));
-                    let old_pen = SelectObject(mem_dc, pen);
-                    let _ = FrameRect(mem_dc, &pill_rc, HBRUSH::default());
-                    SelectObject(mem_dc, old_pen);
-                    let _ = DeleteObject(pen);
+                    let pill_border = CreateSolidBrush(COLORREF(0x00E8A938));
+                    let _ = FrameRect(mem_dc, &pill_rc, pill_border);
+                    let _ = DeleteObject(pill_border);
 
                     SetBkMode(mem_dc, TRANSPARENT);
                     SetTextColor(mem_dc, COLORREF(0x00F7F5F4));

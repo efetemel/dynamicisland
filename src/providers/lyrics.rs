@@ -510,8 +510,7 @@ fn extract_youtube_video_ids(html: &str, max_count: usize) -> Vec<String> {
     let mut rest = html;
     while let Some(pos) = rest.find(needle) {
         let after = &rest[pos + needle.len()..];
-        if after.len() >= 11 {
-            let cand = &after[..11];
+        if let Some(cand) = after.get(..11) {
             if cand
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')

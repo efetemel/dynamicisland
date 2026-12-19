@@ -15,6 +15,7 @@ pub mod steam;
 pub mod system;
 pub mod timer;
 pub mod translate;
+pub mod updater;
 pub mod weather;
 
 use crate::config::AppConfig;

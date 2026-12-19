@@ -7,11 +7,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetSystemMetrics, LoadCursorW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
-    ShowWindow, TranslateMessage, IDC_CROSS, LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOW, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    GetSystemMetrics, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    SetLayeredWindowAttributes, ShowWindow, TranslateMessage, IDC_CROSS, LWA_ALPHA, MSG,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
+    SW_SHOW, WM_KEYDOWN, WM_LBUTTONDOWN, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 #[derive(Debug, Clone)]
@@ -168,9 +168,10 @@ pub fn pick_screen_color_interactive() -> Option<(u8, u8, u8)> {
         // Alpha=1 makes the overlay visually invisible while still capturing the click & crosshair
         let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 1, LWA_ALPHA);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -178,7 +179,7 @@ pub fn pick_screen_color_interactive() -> Option<(u8, u8, u8)> {
         let _ = DestroyWindow(hwnd);
     }
 
-    PICK_RESULT.lock().unwrap().take()
+    PICK_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 unsafe extern "system" fn eyedropper_wnd_proc(
@@ -191,14 +192,18 @@ unsafe extern "system" fn eyedropper_wnd_proc(
         WM_LBUTTONDOWN => {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_ok() {
+                // Hide the alpha=1 overlay briefly so GetPixel reads the true underlying color (#FFFFFF, not #FEFEFE)
+                let _ = ShowWindow(hwnd, SW_HIDE);
                 let hdc = GetDC(None);
                 let cr = GetPixel(hdc, pt.x, pt.y);
                 let _ = ReleaseDC(None, hdc);
-                let raw = cr.0;
-                let r = (raw & 0xFF) as u8;
-                let g = ((raw >> 8) & 0xFF) as u8;
-                let b = ((raw >> 16) & 0xFF) as u8;
-                *PICK_RESULT.lock().unwrap() = Some((r, g, b));
+                if cr.0 != 0xFFFF_FFFF {
+                    let raw = cr.0;
+                    let r = (raw & 0xFF) as u8;
+                    let g = ((raw >> 8) & 0xFF) as u8;
+                    let b = ((raw >> 16) & 0xFF) as u8;
+                    *PICK_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some((r, g, b));
+                }
             }
             PostQuitMessage(0);
             LRESULT(0)

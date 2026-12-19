@@ -77,6 +77,9 @@ impl Color {
 
     pub fn from_hex(hex: &str) -> Option<Self> {
         let s = hex.trim().trim_start_matches('#');
+        if !s.is_ascii() {
+            return None;
+        }
         if s.len() == 6 {
             let r = u8::from_str_radix(&s[0..2], 16).ok()?;
             let g = u8::from_str_radix(&s[2..4], 16).ok()?;
@@ -518,5 +521,14 @@ mod tests {
         );
         assert!(light.text_primary.luminance() < 0.15);
         assert!(light.accent_text.luminance() > 0.90);
+    }
+
+    #[test]
+    fn from_hex_handles_multibyte_utf8_without_panicking() {
+        assert!(Color::from_hex("#ğğğ").is_none());
+        assert!(Color::from_hex("#ağb1").is_none());
+        assert!(Color::from_hex("şşşş").is_none());
+        assert!(Color::from_hex("#38A9E8").is_some());
+        assert!(Color::from_hex("#38A9E8FF").is_some());
     }
 }

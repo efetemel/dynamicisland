@@ -1,5 +1,6 @@
 use crate::providers::clipboard::{write_clipboard_text, ClipboardHandle};
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -32,6 +33,7 @@ impl Default for TranslateSnapshot {
 pub struct TranslateHandle {
     state: Arc<Mutex<TranslateSnapshot>>,
     wake: Arc<(Mutex<bool>, Condvar)>,
+    visible: Arc<AtomicBool>,
 }
 
 impl TranslateHandle {
@@ -41,9 +43,11 @@ impl TranslateHandle {
     ) -> Self {
         let state = Arc::new(Mutex::new(TranslateSnapshot::default()));
         let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let visible = Arc::new(AtomicBool::new(false));
 
         let state_bg = state.clone();
         let wake_bg = wake.clone();
+        let vis_bg = visible.clone();
 
         std::thread::Builder::new()
             .name("translate-worker".into())
@@ -57,6 +61,18 @@ impl TranslateHandle {
                 let mut last_key = String::new();
 
                 loop {
+                    if !vis_bg.load(Ordering::Relaxed) {
+                        let (lock, cvar) = &*wake_bg;
+                        let mut triggered = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*triggered && !vis_bg.load(Ordering::Relaxed) {
+                            triggered = cvar.wait(triggered).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *triggered = false;
+                        if !vis_bg.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                    }
+
                     let clip_latest = clipboard
                         .snapshot()
                         .items
@@ -65,7 +81,7 @@ impl TranslateHandle {
                         .unwrap_or_default();
 
                     let (dir, should_skip) = {
-                        let s = state_bg.lock().unwrap();
+                        let s = state_bg.lock().unwrap_or_else(|e| e.into_inner());
                         let skip = clip_latest.is_empty()
                             || clip_latest.len() > 600
                             || clip_latest == s.translated_text
@@ -78,7 +94,7 @@ impl TranslateHandle {
                     if !should_skip && key != last_key {
                         last_key = key;
                         {
-                            let mut s = state_bg.lock().unwrap();
+                            let mut s = state_bg.lock().unwrap_or_else(|e| e.into_inner());
                             s.source_text = clip_latest.clone();
                             s.loading = true;
                             s.copied_flash = false;
@@ -91,7 +107,7 @@ impl TranslateHandle {
                         let target_lang = if dir == "to_en" { "en" } else { "tr" };
                         let res = fetch_translation(&agent, &clip_latest, target_lang);
                         {
-                            let mut s = state_bg.lock().unwrap();
+                            let mut s = state_bg.lock().unwrap_or_else(|e| e.into_inner());
                             s.loading = false;
                             match res {
                                 Ok((translated, detected)) => {
@@ -110,11 +126,11 @@ impl TranslateHandle {
                     }
 
                     let (lock, cvar) = &*wake_bg;
-                    let mut triggered = lock.lock().unwrap();
+                    let mut triggered = lock.lock().unwrap_or_else(|e| e.into_inner());
                     if !*triggered {
                         let (guard, _) = cvar
                             .wait_timeout(triggered, Duration::from_millis(900))
-                            .unwrap();
+                            .unwrap_or_else(|e| e.into_inner());
                         triggered = guard;
                     }
                     *triggered = false;
@@ -122,7 +138,18 @@ impl TranslateHandle {
             })
             .ok();
 
-        Self { state, wake }
+        Self {
+            state,
+            wake,
+            visible,
+        }
+    }
+
+    pub fn set_visible(&self, vis: bool) {
+        let prev = self.visible.swap(vis, Ordering::Relaxed);
+        if vis && !prev {
+            self.notify_wake();
+        }
     }
 
     #[cfg(test)]
@@ -138,6 +165,7 @@ impl TranslateHandle {
                 error: String::new(),
             })),
             wake: Arc::new((Mutex::new(false), Condvar::new())),
+            visible: Arc::new(AtomicBool::new(false)),
         }
     }
 

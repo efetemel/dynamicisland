@@ -626,34 +626,56 @@ impl PluginManager {
         }
     }
 
+    pub fn active_plugin_id(&self) -> Option<&str> {
+        self.plugins
+            .get(self.active_index)
+            .filter(|p| p.enabled)
+            .or_else(|| self.plugins.iter().find(|p| p.enabled))
+            .map(|p| p.manifest.id.as_str())
+    }
+
     pub fn tick(&mut self) -> bool {
-        let mut changed = false;
+        let target_idx = self
+            .plugins
+            .get(self.active_index)
+            .filter(|p| p.enabled)
+            .map(|_| self.active_index)
+            .or_else(|| self.plugins.iter().position(|p| p.enabled));
+        let Some(i) = target_idx else {
+            return false;
+        };
+
         let now = Instant::now();
-        for i in 0..self.plugins.len() {
-            if !self.plugins[i].enabled {
-                continue;
-            }
-            let interval = Duration::from_millis(self.plugins[i].manifest.tick_ms.max(250));
-            if now.duration_since(self.plugins[i].last_tick) >= interval {
-                self.plugins[i].last_tick = now;
-                let mut scope = Scope::new();
-                let res = self.engine.call_fn::<Dynamic>(
-                    &mut scope,
-                    &self.plugins[i].ast,
-                    "tick",
-                    (self.plugins[i].state.clone(),),
-                );
-                if let Ok(val) = res {
-                    if let Some(m) = val.try_cast::<Map>() {
-                        self.plugins[i].state = m;
-                        self.plugins[i].tree =
-                            self.eval_render(&self.plugins[i].ast, &self.plugins[i].state);
-                        changed = true;
-                    }
+        let interval = Duration::from_millis(self.plugins[i].manifest.tick_ms.max(250));
+        if now.duration_since(self.plugins[i].last_tick) < interval {
+            return false;
+        }
+        self.plugins[i].last_tick = now;
+        let mut scope = Scope::new();
+        let res = self.engine.call_fn::<Dynamic>(
+            &mut scope,
+            &self.plugins[i].ast,
+            "tick",
+            (self.plugins[i].state.clone(),),
+        );
+        match res {
+            Ok(val) => {
+                if let Some(m) = val.try_cast::<Map>() {
+                    self.plugins[i].state = m;
+                    let next_tree =
+                        self.eval_render(&self.plugins[i].ast, &self.plugins[i].state);
+                    let changed = format!("{:?}", next_tree) != format!("{:?}", self.plugins[i].tree);
+                    self.plugins[i].tree = next_tree;
+                    self.plugins[i].last_error = None;
+                    return changed;
                 }
             }
+            Err(e) => {
+                self.plugins[i].last_error = Some(e.to_string());
+                return true;
+            }
         }
-        changed
+        false
     }
 
     pub fn dispatch_action(&mut self, plugin_id: &str, action_id: &str) -> bool {
@@ -705,6 +727,31 @@ impl PluginManager {
                     self.plugins[idx].state = m;
                     self.plugins[idx].tree =
                         self.eval_render(&self.plugins[idx].ast, &self.plugins[idx].state);
+                }
+            }
+        }
+    }
+
+    pub fn force_tick_active(&mut self) {
+        let target_idx = self
+            .plugins
+            .get(self.active_index)
+            .filter(|p| p.enabled)
+            .map(|_| self.active_index)
+            .or_else(|| self.plugins.iter().position(|p| p.enabled));
+        if let Some(idx) = target_idx {
+            let mut scope = Scope::new();
+            if let Ok(val) = self.engine.call_fn::<Dynamic>(
+                &mut scope,
+                &self.plugins[idx].ast,
+                "tick",
+                (self.plugins[idx].state.clone(),),
+            ) {
+                if let Some(m) = val.try_cast::<Map>() {
+                    self.plugins[idx].state = m;
+                    self.plugins[idx].tree =
+                        self.eval_render(&self.plugins[idx].ast, &self.plugins[idx].state);
+                    self.plugins[idx].last_tick = Instant::now();
                 }
             }
         }

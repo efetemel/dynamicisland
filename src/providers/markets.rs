@@ -50,36 +50,50 @@ impl MarketsHandle {
                 let agent = ureq::AgentBuilder::new()
                     .timeout_connect(Duration::from_secs(6))
                     .timeout_read(Duration::from_secs(10))
-                    .user_agent("DynamicIsland/0.2")
+                    .user_agent(concat!("DynamicIsland/", env!("CARGO_PKG_VERSION")))
                     .build();
 
                 loop {
                     let res = fetch_markets(&agent);
-                    {
-                        let mut s = state_bg.lock().unwrap();
+                    let changed = {
+                        let mut s = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        let was_loading = s.loading;
                         s.loading = false;
                         match res {
                             Ok(q) => {
+                                let diff = was_loading
+                                    || s.error.is_some()
+                                    || s.quotes.len() != q.len()
+                                    || s.quotes.iter().zip(q.iter()).any(|(a, b)| {
+                                        a.price_text != b.price_text
+                                            || (a.change_pct - b.change_pct).abs() > 0.01
+                                    });
                                 s.quotes = q;
                                 s.error = None;
+                                diff
                             }
                             Err(e) => {
-                                if s.quotes.is_empty() {
+                                if s.quotes.is_empty() && s.error.as_deref() != Some(e.as_str()) {
                                     s.error = Some(e);
+                                    true
+                                } else {
+                                    was_loading
                                 }
                             }
                         }
-                    }
-                    if let Some(ref cb) = notify_redraw {
-                        cb();
+                    };
+                    if changed {
+                        if let Some(ref cb) = notify_redraw {
+                            cb();
+                        }
                     }
 
                     let (lock, cvar) = &*wake_bg;
-                    let mut triggered = lock.lock().unwrap();
+                    let mut triggered = lock.lock().unwrap_or_else(|e| e.into_inner());
                     if !*triggered {
                         let (guard, _) = cvar
                             .wait_timeout(triggered, Duration::from_secs(180))
-                            .unwrap();
+                            .unwrap_or_else(|e| e.into_inner());
                         triggered = guard;
                     }
                     *triggered = false;

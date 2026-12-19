@@ -706,6 +706,7 @@ fn hid_write_overlapped(handle: HANDLE, data: &[u8], timeout_ms: u32) -> bool {
                     GetOverlappedResult(handle, &ov, &mut written, false).is_ok()
                 } else {
                     let _ = CancelIoEx(handle, Some(&ov));
+                    let _ = GetOverlappedResult(handle, &ov, &mut written, true);
                     false
                 }
             }
@@ -733,6 +734,7 @@ fn hid_read_overlapped(handle: HANDLE, buf: &mut [u8], timeout_ms: u32) -> Optio
                         .map(|_| read as usize)
                 } else {
                     let _ = CancelIoEx(handle, Some(&ov));
+                    let _ = GetOverlappedResult(handle, &ov, &mut read, true);
                     None
                 }
             }
@@ -754,7 +756,7 @@ fn ajazz_worker_loop(
 ) {
     let mut seq = 0u64;
     let mut last_battery: Option<u8> = None;
-    let mut last_feature_poll = Instant::now() - Duration::from_secs(30);
+    let mut last_feature_poll: Option<Instant> = None;
 
     loop {
         if !flags.enabled.load(Ordering::SeqCst) || !flags.mouse.load(Ordering::SeqCst) {
@@ -829,12 +831,12 @@ fn ajazz_worker_loop(
                 let mut charging = reading.is_charging;
 
                 // Optional 0x83 feature query for magnetic charging dock
-                if reading.online
-                    && !charging
-                    && last_feature_poll.elapsed() >= Duration::from_secs(15)
-                {
+                let feature_due = last_feature_poll
+                    .map(|t| t.elapsed() >= Duration::from_secs(15))
+                    .unwrap_or(true);
+                if reading.online && !charging && feature_due {
                     if let Some(ref dev_path) = reading.device_path {
-                        last_feature_poll = Instant::now();
+                        last_feature_poll = Some(Instant::now());
                         let is_dongle = reading.connection == "2.4G";
                         if let Some(feat) = query_ajazz_feature_battery(dev_path, is_dongle) {
                             if let Some(fb) = feat.battery {
@@ -1092,7 +1094,7 @@ impl<'a> ProtoReader<'a> {
 
     fn read_bytes(&mut self) -> &'a [u8] {
         let len = self.read_varint() as usize;
-        let end = (self.pos + len).min(self.buf.len());
+        let end = self.pos.saturating_add(len).min(self.buf.len());
         let slice = &self.buf[self.pos..end];
         self.pos = end;
         slice
@@ -1108,13 +1110,13 @@ impl<'a> ProtoReader<'a> {
                 let _ = self.read_varint();
             }
             1 => {
-                self.pos = (self.pos + 8).min(self.buf.len());
+                self.pos = self.pos.saturating_add(8).min(self.buf.len());
             }
             2 => {
                 let _ = self.read_bytes();
             }
             5 => {
-                self.pos = (self.pos + 4).min(self.buf.len());
+                self.pos = self.pos.saturating_add(4).min(self.buf.len());
             }
             _ => {
                 self.pos = self.buf.len();

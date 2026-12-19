@@ -950,35 +950,41 @@ pub fn draw_theme_animated(r: &D2DRenderer, cx: f32, cy: f32, size: f32, dark_t:
         let scale = 0.72 + 0.28 * moon_vis;
         let rad = h * 0.76 * scale;
         let rot = (1.0 - moon_vis) * -0.75;
-        // Draw crisp crescent polygon using outer arc + inner offset arc
-        let mut pts = Vec::with_capacity(28);
+        // Draw crisp crescent polygon using outer arc + inner offset arc (zero heap allocation, symmetric rotation)
+        let mut pts = [D2D_POINT_2F { x: 0.0, y: 0.0 }; 28];
+        let mut pt_len = 0usize;
         let start_a = -0.78 + rot;
         let end_a = 3.92 + rot;
         for i in 0..=14 {
             let a = start_a + (end_a - start_a) * (i as f32 / 14.0);
-            pts.push(D2D_POINT_2F {
+            pts[pt_len] = D2D_POINT_2F {
                 x: cx + a.cos() * rad,
                 y: cy + a.sin() * rad,
-            });
+            };
+            pt_len += 1;
         }
-        // Inner cutout curve returning from end to start
-        let cut_dx = (0.36_f32 * rad) * (rot + 0.55).cos();
-        let cut_dy = (0.36_f32 * rad) * (rot + 0.55).sin() - 0.22 * rad;
+        // Inner cutout curve returning from end to start (rotated rigidly with moon)
+        let base_dx = 0.36 * rad * 0.55_f32.cos();
+        let base_dy = 0.36 * rad * 0.55_f32.sin() - 0.22 * rad;
+        let (sin_r, cos_r) = rot.sin_cos();
+        let cut_dx = base_dx * cos_r - base_dy * sin_r;
+        let cut_dy = base_dx * sin_r + base_dy * cos_r;
         let cut_r = rad * 0.78;
         let inner_start = 3.55 + rot;
         let inner_end = -0.42 + rot;
         for i in 0..=12 {
             let a = inner_start + (inner_end - inner_start) * (i as f32 / 12.0);
-            pts.push(D2D_POINT_2F {
+            pts[pt_len] = D2D_POINT_2F {
                 x: cx + cut_dx + a.cos() * cut_r,
                 y: cy + cut_dy + a.sin() * cut_r,
-            });
+            };
+            pt_len += 1;
         }
         unsafe {
             if let Ok(geom) = r.d2d_factory.CreatePathGeometry() {
                 if let Ok(sink) = geom.Open() {
                     sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
-                    for p in &pts[1..] {
+                    for p in &pts[1..pt_len] {
                         sink.AddLine(*p);
                     }
                     sink.EndFigure(D2D1_FIGURE_END_CLOSED);

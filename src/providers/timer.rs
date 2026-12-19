@@ -87,13 +87,15 @@ impl TimerHandle {
     }
 
     pub fn take_finished_alert(&self) -> Option<String> {
-        let mut s = self.inner.lock().unwrap();
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         advance(&mut s);
         s.pending_alert.take()
     }
 
     pub fn is_running(&self) -> bool {
-        self.inner.lock().unwrap().running
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        advance(&mut s);
+        s.running
     }
 
     pub fn set_mode(&self, stopwatch: bool) {
@@ -125,11 +127,12 @@ impl TimerHandle {
     }
 
     pub fn add_minute(&self) {
-        let mut s = self.inner.lock().unwrap();
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         advance(&mut s);
         if s.mode == TimerMode::Countdown {
-            s.preset_secs += 60;
-            s.remaining_ms += 60_000;
+            let max_secs = 180 * 60;
+            s.preset_secs = (s.preset_secs + 60).min(max_secs);
+            s.remaining_ms = (s.remaining_ms + 60_000).min(max_secs * 1000);
             s.finished = false;
         }
     }
@@ -184,7 +187,8 @@ fn advance(s: &mut TimerInner) {
     if let Some(prev) = s.last_anchor {
         let delta_ms = now.duration_since(prev).as_millis() as u64;
         if delta_ms > 0 {
-            s.last_anchor = Some(now);
+            // Advance anchor by exact consumed milliseconds so sub-ms remainders never drift
+            s.last_anchor = Some(prev + std::time::Duration::from_millis(delta_ms));
             match s.mode {
                 TimerMode::Countdown => {
                     if delta_ms >= s.remaining_ms {

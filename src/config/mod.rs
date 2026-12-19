@@ -132,6 +132,7 @@ pub struct AppConfig {
     pub greeting_mode: GreetingMode,
     pub language: String,
     pub autostart: bool,
+    pub auto_check_updates: bool,
 
     // Appearance & Theme
     pub theme_preset: ThemePreset,
@@ -215,6 +216,7 @@ impl Default for AppConfig {
             greeting_mode: GreetingMode::Simple,
             language: "tr".to_string(),
             autostart: false,
+            auto_check_updates: true,
 
             theme_preset: ThemePreset::Obsidian,
             color_mode: ColorMode::Dark,
@@ -265,8 +267,24 @@ impl Default for AppConfig {
 
             screenshot_auto_copy: true,
             screenshot_delay_secs: 0,
-            config_version: 2,
+            config_version: 3,
         }
+    }
+}
+
+fn sanitize_f32(val: f32, default: f32, min: f32, max: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+fn sanitize_f64(val: f64, default: f64, min: f64, max: f64) -> f64 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        default
     }
 }
 
@@ -297,12 +315,35 @@ impl AppConfig {
                     cfg.enabled_tabs = vec![IslandTab::Overview];
                 }
                 cfg.notif_peek_duration_secs = cfg.notif_peek_duration_secs.clamp(2, 12);
+                cfg.sanitize();
                 return cfg;
             }
         }
         let cfg = Self::default();
         let _ = cfg.save();
         cfg
+    }
+
+    pub fn sanitize(&mut self) {
+        let def = Self::default();
+        self.opacity = sanitize_f32(self.opacity, def.opacity, 0.35, 1.0);
+        self.border_width = sanitize_f32(self.border_width, def.border_width, 0.0, 4.0);
+        self.pill_width = sanitize_f32(self.pill_width, def.pill_width, 160.0, 420.0);
+        self.pill_height = sanitize_f32(self.pill_height, def.pill_height, 26.0, 56.0);
+        self.pill_corner_radius =
+            sanitize_f32(self.pill_corner_radius, def.pill_corner_radius, 8.0, 28.0);
+        self.panel_width = sanitize_f32(self.panel_width, def.panel_width, 400.0, 640.0);
+        self.panel_height = sanitize_f32(self.panel_height, def.panel_height, 200.0, 360.0);
+        self.panel_corner_radius =
+            sanitize_f32(self.panel_corner_radius, def.panel_corner_radius, 12.0, 36.0);
+        self.top_offset = sanitize_f32(self.top_offset, def.top_offset, 0.0, 40.0);
+        self.horizontal_offset =
+            sanitize_f32(self.horizontal_offset, def.horizontal_offset, -120.0, 120.0);
+        self.hover_trigger_width =
+            sanitize_f32(self.hover_trigger_width, def.hover_trigger_width, 80.0, 500.0);
+        self.animation_speed = sanitize_f32(self.animation_speed, def.animation_speed, 0.4, 2.5);
+        self.weather_lat = sanitize_f64(self.weather_lat, def.weather_lat, -90.0, 90.0);
+        self.weather_lon = sanitize_f64(self.weather_lon, def.weather_lon, -180.0, 180.0);
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -432,6 +473,20 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_recovers_nan_and_infinite_floats() {
+        let mut cfg = AppConfig::default();
+        cfg.opacity = f32::NAN;
+        cfg.panel_width = f32::INFINITY;
+        cfg.animation_speed = f32::NEG_INFINITY;
+        cfg.weather_lat = f64::NAN;
+        cfg.sanitize();
+        assert!(cfg.opacity.is_finite() && cfg.opacity >= 0.35);
+        assert!(cfg.panel_width.is_finite() && cfg.panel_width >= 400.0);
+        assert!(cfg.animation_speed.is_finite() && cfg.animation_speed >= 0.4);
+        assert!(cfg.weather_lat.is_finite());
+    }
 
     #[test]
     fn config_toml_roundtrip() {

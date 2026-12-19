@@ -65,7 +65,7 @@ impl FixturesHandle {
                 let agent = ureq::AgentBuilder::new()
                     .timeout_connect(Duration::from_secs(6))
                     .timeout_read(Duration::from_secs(10))
-                    .user_agent("DynamicIsland/0.2")
+                    .user_agent(concat!("DynamicIsland/", env!("CARGO_PKG_VERSION")))
                     .build();
 
                 loop {
@@ -100,10 +100,14 @@ impl FixturesHandle {
                         cb();
                     }
 
-                    // Download any uncached team logo PNGs in the background
+                    // Download any uncached team logo PNGs in the background (bounded cache <= 80 logos)
                     let mut downloaded_since_notify = 0usize;
                     for url in logo_urls {
-                        if logos_bg.lock().unwrap().contains_key(&url) {
+                        if logos_bg
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains_key(&url)
+                        {
                             continue;
                         }
                         if let Ok(resp) = agent.get(&url).call() {
@@ -111,7 +115,14 @@ impl FixturesHandle {
                             if resp.into_reader().take(256 * 1024).read_to_end(&mut buf).is_ok()
                                 && !buf.is_empty()
                             {
-                                logos_bg.lock().unwrap().insert(url, buf);
+                                let mut map = logos_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                if map.len() >= 80 {
+                                    if let Some(evict_key) = map.keys().next().cloned() {
+                                        map.remove(&evict_key);
+                                    }
+                                }
+                                map.insert(url, buf);
+                                drop(map);
                                 downloaded_since_notify += 1;
                                 if downloaded_since_notify >= 6 {
                                     downloaded_since_notify = 0;
@@ -304,8 +315,8 @@ pub fn extract_upcoming_calendar_dates(
         let Some(s) = entry.as_str() else {
             continue;
         };
-        if s.len() >= 10 {
-            if let Ok(d) = NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d") {
+        if let Some(prefix) = s.get(..10) {
+            if let Ok(d) = NaiveDate::parse_from_str(prefix, "%Y-%m-%d") {
                 if d >= today && d <= end && !dates.contains(&d) {
                     dates.push(d);
                 }

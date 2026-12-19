@@ -105,18 +105,31 @@ fn run_notification_loop(
     }
 
     let mut seen_ids: HashSet<u32> = HashSet::new();
+    let mut dismissed_ids: HashSet<u32> = HashSet::new();
+    let mut active_win_ids: Vec<u32> = Vec::new();
     let mut first_pass = true;
+
+    let apply_cmd = |cmd: NotificationCommand,
+                     dismissed: &mut HashSet<u32>,
+                     active_ids: &Vec<u32>| {
+        match cmd {
+            NotificationCommand::Dismiss(id) => {
+                dismissed.insert(id);
+                let _ = listener.RemoveNotification(id);
+            }
+            NotificationCommand::ClearAll => {
+                for &id in active_ids {
+                    dismissed.insert(id);
+                    let _ = listener.RemoveNotification(id);
+                }
+                let _ = listener.ClearNotifications();
+            }
+        }
+    };
 
     loop {
         while let Ok(cmd) = rx.try_recv() {
-            match cmd {
-                NotificationCommand::Dismiss(id) => {
-                    let _ = listener.RemoveNotification(id);
-                }
-                NotificationCommand::ClearAll => {
-                    let _ = listener.ClearNotifications();
-                }
-            }
+            apply_cmd(cmd, &mut dismissed_ids, &active_win_ids);
         }
 
         if let Ok(list) = listener
@@ -124,10 +137,15 @@ fn run_notification_loop(
             .and_then(|op| op.get())
         {
             let mut parsed = Vec::new();
+            let mut live_ids: HashSet<u32> = HashSet::new();
             let count = list.Size().unwrap_or(0);
             for i in 0..count {
                 if let Ok(n) = list.GetAt(i) {
                     let id = n.Id().unwrap_or(0);
+                    live_ids.insert(id);
+                    if dismissed_ids.contains(&id) {
+                        continue;
+                    }
                     let app_name = n
                         .AppInfo()
                         .and_then(|a| a.DisplayInfo())
@@ -158,6 +176,13 @@ fn run_notification_loop(
                 }
             }
 
+            // Prune dismissed IDs that Windows has already removed; bound seen_ids to prevent unbounded growth
+            dismissed_ids.retain(|id| live_ids.contains(id));
+            if seen_ids.len() > 256 {
+                seen_ids.retain(|id| live_ids.contains(id));
+            }
+            active_win_ids = live_ids.into_iter().collect();
+
             // Newest notifications first
             parsed.sort_by(|a, b| b.created_unix.cmp(&a.created_unix).then_with(|| b.id.cmp(&a.id)));
 
@@ -172,7 +197,7 @@ fn run_notification_loop(
             }
             first_pass = false;
 
-            let mut guard = state.lock().unwrap();
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             let local_items: Vec<NotificationItem> = guard
                 .items
                 .iter()
@@ -199,14 +224,7 @@ fn run_notification_loop(
 
         // Wake immediately on dismiss/clear command or poll every 1.2s
         if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(1200)) {
-            match cmd {
-                NotificationCommand::Dismiss(id) => {
-                    let _ = listener.RemoveNotification(id);
-                }
-                NotificationCommand::ClearAll => {
-                    let _ = listener.ClearNotifications();
-                }
-            }
+            apply_cmd(cmd, &mut dismissed_ids, &active_win_ids);
         }
     }
 }

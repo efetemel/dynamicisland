@@ -153,7 +153,7 @@ fn run_audio_loop(
         );
         if sig != last_sig {
             last_sig = sig;
-            *state.lock().unwrap() = snap;
+            *state.lock().unwrap_or_else(|e| e.into_inner()) = snap;
             if let Some(ref cb) = notify_redraw {
                 cb();
             }
@@ -161,12 +161,7 @@ fn run_audio_loop(
 
         if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(1500)) {
             apply_command(&enumerator, cmd);
-            let snap = poll_audio(&enumerator);
-            *state.lock().unwrap() = snap;
-            last_sig.clear();
-            if let Some(ref cb) = notify_redraw {
-                cb();
-            }
+            // Next loop iteration drains any queued commands, polls once, and notifies once
         }
     }
 }

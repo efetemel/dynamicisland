@@ -230,36 +230,45 @@ pub fn spawn_weather_worker(
     std::thread::Builder::new()
         .name("weather-worker".into())
         .spawn(move || {
-            let mut last_fetch: Option<Instant> = None;
+            let mut next_fetch_at: Option<Instant> = None;
             loop {
                 let (city, lat, lon, dirty) = {
-                    let mut t = target.lock().unwrap();
+                    let mut t = target.lock().unwrap_or_else(|e| e.into_inner());
                     let d = t.dirty;
                     t.dirty = false;
                     (t.city.clone(), t.lat, t.lon, d)
                 };
 
                 let should_fetch = dirty
-                    || last_fetch
-                        .map(|t| t.elapsed() >= Duration::from_secs(15 * 60))
+                    || next_fetch_at
+                        .map(|deadline| Instant::now() >= deadline)
                         .unwrap_or(true);
 
                 if should_fetch {
                     let (final_city, final_lat, final_lon) = if dirty {
-                        geocode_city(&city).unwrap_or((city.clone(), lat, lon))
+                        let resolved = geocode_city(&city).unwrap_or((city.clone(), lat, lon));
+                        // Persist resolved coordinates so 15-minute refreshes do not revert!
+                        let mut t = target.lock().unwrap_or_else(|e| e.into_inner());
+                        if !t.dirty && t.city == city {
+                            t.city = resolved.0.clone();
+                            t.lat = resolved.1;
+                            t.lon = resolved.2;
+                        }
+                        resolved
                     } else {
                         (city.clone(), lat, lon)
                     };
 
                     if let Some(snap) = fetch_weather(&final_city, final_lat, final_lon) {
-                        *state.lock().unwrap() = snap;
-                        last_fetch = Some(Instant::now());
+                        *state.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+                        next_fetch_at = Some(Instant::now() + Duration::from_secs(15 * 60));
                     } else {
-                        let mut s = state.lock().unwrap();
+                        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                         if !s.loaded {
                             s.failed = true;
                         }
-                        last_fetch = Some(Instant::now() - Duration::from_secs(13 * 60));
+                        // Retry in 2 minutes without risking Instant::now() underflow on early boot
+                        next_fetch_at = Some(Instant::now() + Duration::from_secs(2 * 60));
                     }
                     notify_redraw();
                 }

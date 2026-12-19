@@ -4,8 +4,10 @@ use crate::config::{
     AnimationProfile, AppConfig, DisplayMode, GreetingMode, IslandTab, TabTransition, TempUnit,
 };
 use crate::plugins::PluginManager;
+use crate::providers::updater::{UpdateState, UpdaterHandle, APP_VERSION};
 use crate::ui::d2d::{rect, D2DRenderer, TextAlign, TextStyle};
 use crate::ui::icons;
+use std::sync::Arc;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -17,20 +19,25 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
-    GetWindowLongPtrW, LoadCursorW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN,
-    SW_SHOW, SW_SHOWNORMAL, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CAPTION,
-    WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX, WS_SYSMENU, WS_VISIBLE,
+    GetWindowLongPtrW, LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, IDC_ARROW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW,
+    SW_SHOWNORMAL, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_EX_NOREDIRECTIONBITMAP, WS_MINIMIZEBOX,
+    WS_SYSMENU, WS_VISIBLE,
 };
 
 const SETTINGS_CLASS: PCWSTR = w!("DynamicIslandSettingsWindow");
+const WM_APP_UPDATER_REDRAW: u32 = WM_APP + 5;
 
 const CITY_PRESETS: &[&str] = &[
     "Istanbul",
@@ -310,6 +317,10 @@ enum SettingAction {
     ReloadPlugins,
     OpenPluginsFolder,
     OpenGithub,
+    ToggleAutoCheckUpdates,
+    CheckUpdatesNow,
+    DownloadAndInstallUpdate,
+    OpenUpdateRelease(String),
 }
 
 struct HitItem {
@@ -375,6 +386,9 @@ pub struct SettingsWindowState {
     plugins: Vec<PluginEntry>,
     pub monitor_count: usize,
     mica_active: bool,
+    updater: UpdaterHandle,
+    last_hovered_hit: Option<usize>,
+    mouse_tracked: bool,
     on_change: Box<dyn Fn(SettingsCallbackData)>,
 }
 
@@ -415,6 +429,7 @@ fn sync_titlebar_theme(hwnd: HWND, mode: ColorMode) -> bool {
 pub fn open_settings_window(
     cfg: AppConfig,
     plugins: &PluginManager,
+    updater: UpdaterHandle,
     monitor_count: usize,
     on_change: Box<dyn Fn(SettingsCallbackData)>,
 ) -> Option<HWND> {
@@ -459,13 +474,35 @@ pub fn open_settings_window(
 
         let mica_active = sync_titlebar_theme(hwnd, cfg.color_mode);
 
+        let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+        if (dpi - 1.0).abs() > 0.01 {
+            let scaled_w = (920.0 * dpi).round() as i32;
+            let scaled_h = (640.0 * dpi).round() as i32;
+            let sx = ((screen_w - scaled_w) / 2).max(0);
+            let sy = ((screen_h - scaled_h) / 2).max(0);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                sx,
+                sy,
+                scaled_w,
+                scaled_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         let cw = (rc.right - rc.left).max(1) as u32;
         let ch = (rc.bottom - rc.top).max(1) as u32;
-        let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
 
-        let renderer = D2DRenderer::new(hwnd, cw, ch, dpi).ok()?;
+        let renderer = match D2DRenderer::new(hwnd, cw, ch, dpi) {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = DestroyWindow(hwnd);
+                return None;
+            }
+        };
         let plugin_entries = plugins
             .plugins
             .iter()
@@ -490,8 +527,19 @@ pub fn open_settings_window(
             .and_then(Color::from_hex)
             .unwrap_or_else(|| cfg.palette().accent);
         let (ph, ps, pv) = rgb_to_hsv(init_col);
-        let hue_bmp = build_hue_bitmap(&renderer);
-        let sv_bmp = build_sv_bitmap(&renderer, ph);
+        // Lazy-create color picker bitmaps only when the user opens the color picker
+        let hue_bmp = None;
+        let sv_bmp = None;
+
+        let hwnd_raw = hwnd.0 as isize;
+        updater.set_settings_notify(Some(Arc::new(move || {
+            let _ = PostMessageW(
+                HWND(hwnd_raw as *mut _),
+                WM_APP_UPDATER_REDRAW,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        })));
 
         let state = Box::new(SettingsWindowState {
             hwnd,
@@ -524,6 +572,9 @@ pub fn open_settings_window(
             plugins: plugin_entries,
             monitor_count: monitor_count.max(1),
             mica_active,
+            updater,
+            last_hovered_hit: None,
+            mouse_tracked: false,
             on_change,
         });
 
@@ -655,7 +706,7 @@ impl SettingsWindowState {
             true,
         );
         self.renderer.draw_text(
-            "v0.2",
+            &format!("v{APP_VERSION}"),
             rect(18.0, 34.0, side_w - 36.0, 14.0),
             TextStyle::Micro,
             dim,
@@ -1088,7 +1139,10 @@ impl SettingsWindowState {
 
                 // Inline Custom Direct2D HSV Color Picker
                 if self.color_picker_open {
-                    if (self.cached_sv_hue - self.picker_h).abs() > 0.4 {
+                    if self.hue_bmp.is_none() {
+                        self.hue_bmp = build_hue_bitmap(&self.renderer);
+                    }
+                    if self.sv_bmp.is_none() || (self.cached_sv_hue - self.picker_h).abs() > 0.4 {
                         self.cached_sv_hue = self.picker_h;
                         self.sv_bmp = build_sv_bitmap(&self.renderer, self.picker_h);
                     }
@@ -1100,7 +1154,7 @@ impl SettingsWindowState {
 
                     let sv_r = rect(panel_x, div2_y + 10.0, panel_w, 102.0);
                     if let Some(bmp) = &self.sv_bmp {
-                        self.renderer.draw_bitmap_rounded(bmp, sv_r, 6.0);
+                        self.renderer.draw_bitmap_stretch_rounded(bmp, sv_r, 6.0);
                     }
                     self.renderer.stroke_rounded_rect(sv_r, 6.0, 1.0, border);
 
@@ -1118,7 +1172,7 @@ impl SettingsWindowState {
 
                     let hue_r = rect(panel_x, sv_r.bottom + 10.0, panel_w, 14.0);
                     if let Some(bmp) = &self.hue_bmp {
-                        self.renderer.draw_bitmap_rounded(bmp, hue_r, 7.0);
+                        self.renderer.draw_bitmap_stretch_rounded(bmp, hue_r, 7.0);
                     }
                     self.renderer.stroke_rounded_rect(hue_r, 7.0, 1.0, border);
                     let hx = hue_r.left + (self.picker_h / 360.0).clamp(0.0, 1.0) * (hue_r.right - hue_r.left);
@@ -1781,8 +1835,9 @@ impl SettingsWindowState {
                     true,
                 );
 
-                // Fluent status pill: • Aktif · v0.2
-                let pill_r = rect(card.right - 114.0, y + 18.0, 98.0, 24.0);
+                // Fluent status pill: • Aktif · vX.Y.Z
+                let ver_tag = format!("v{APP_VERSION}");
+                let pill_r = rect(card.right - 122.0, y + 18.0, 106.0, 24.0);
                 self.renderer.fill_rounded_rect(
                     pill_r,
                     12.0,
@@ -1791,7 +1846,7 @@ impl SettingsWindowState {
                 self.renderer
                     .fill_circle(pill_r.left + 13.0, pill_r.top + 12.0, 3.2, palette.success);
                 self.renderer.draw_text(
-                    "Aktif · v0.2",
+                    &format!("Aktif · {ver_tag}"),
                     rect(pill_r.left + 20.0, pill_r.top, pill_r.right - pill_r.left - 24.0, 24.0),
                     TextStyle::Micro,
                     palette.success,
@@ -1803,9 +1858,9 @@ impl SettingsWindowState {
                     .draw_line(card.left, y + 60.0, card.right, y + 60.0, 1.0, border);
 
                 let rows = [
-                    (i18n.t("about_version"), "v0.2"),
+                    (i18n.t("about_version"), ver_tag.as_str()),
                     (i18n.t("about_developer"), "Efe Temel"),
-                    (i18n.t("about_github"), "github.com/efetemel"),
+                    (i18n.t("about_github"), "github.com/efetemel/dynamicisland"),
                 ];
                 for (idx, (k, v)) in rows.iter().enumerate() {
                     let ry = y + 70.0 + idx as f32 * 32.0;
@@ -1817,7 +1872,7 @@ impl SettingsWindowState {
                         TextAlign::Left,
                         true,
                     );
-                    let val_col = if *v == "github.com/efetemel" { accent } else { fg };
+                    let val_col = if v.starts_with("github.com") { accent } else { fg };
                     self.renderer.draw_text(
                         v,
                         rect(cx + 168.0, ry, cw - 188.0, 24.0),
@@ -1861,6 +1916,190 @@ impl SettingsWindowState {
                     in_content: true,
                 });
                 y += 280.0;
+
+                // ── WinUI 3 Updates Section ──
+                y = self.draw_section_header(cx, y, i18n.t("upd_section"), dim);
+                y = self.draw_toggle_row(
+                    cx,
+                    y,
+                    cw,
+                    i18n.t("upd_auto_check"),
+                    Some(i18n.t("upd_auto_check_hint")),
+                    self.cfg.auto_check_updates,
+                    SettingAction::ToggleAutoCheckUpdates,
+                    &palette,
+                );
+
+                let upd = self.updater.snapshot();
+                let ucard_h = match &upd {
+                    UpdateState::Available(_) => 106.0,
+                    UpdateState::Downloading { .. } => 84.0,
+                    _ => 64.0,
+                };
+                let ucard = rect(cx, y, cw, ucard_h);
+                self.renderer.fill_rounded_rect(ucard, 4.0, surf);
+                self.renderer.stroke_rounded_rect(ucard, 4.0, 1.0, border);
+
+                match upd {
+                    UpdateState::Idle => {
+                        self.renderer.draw_text(
+                            &format!("v{APP_VERSION} · github.com/efetemel/dynamicisland"),
+                            rect(ucard.left + 16.0, ucard.top, cw - 200.0, ucard_h),
+                            TextStyle::Body,
+                            dim,
+                            TextAlign::Left,
+                            true,
+                        );
+                        let btn = rect(ucard.right - 178.0, ucard.top + 16.0, 162.0, 32.0);
+                        self.draw_button(btn, i18n.t("upd_check_now"), true, false, &palette);
+                        self.hits.push(HitItem {
+                            rect: btn,
+                            action: SettingAction::CheckUpdatesNow,
+                            in_content: true,
+                        });
+                    }
+                    UpdateState::Checking => {
+                        self.renderer.draw_text(
+                            i18n.t("upd_checking"),
+                            rect(ucard.left + 16.0, ucard.top, cw - 32.0, ucard_h),
+                            TextStyle::BodyMedium,
+                            accent,
+                            TextAlign::Left,
+                            true,
+                        );
+                    }
+                    UpdateState::UpToDate { checked_at } => {
+                        self.renderer.fill_circle(
+                            ucard.left + 22.0,
+                            ucard.top + ucard_h * 0.5,
+                            4.0,
+                            palette.success,
+                        );
+                        self.renderer.draw_text(
+                            &format!("{} (v{APP_VERSION}) · {}", i18n.t("upd_up_to_date"), checked_at),
+                            rect(ucard.left + 34.0, ucard.top, cw - 210.0, ucard_h),
+                            TextStyle::BodyMedium,
+                            fg,
+                            TextAlign::Left,
+                            true,
+                        );
+                        let btn = rect(ucard.right - 156.0, ucard.top + 16.0, 140.0, 32.0);
+                        self.draw_button(btn, i18n.t("upd_recheck"), false, false, &palette);
+                        self.hits.push(HitItem {
+                            rect: btn,
+                            action: SettingAction::CheckUpdatesNow,
+                            in_content: true,
+                        });
+                    }
+                    UpdateState::Available(info) => {
+                        self.renderer.fill_circle(ucard.left + 22.0, ucard.top + 22.0, 4.0, accent);
+                        self.renderer.draw_text(
+                            &format!("{}: {}", i18n.t("upd_available"), info.tag),
+                            rect(ucard.left + 34.0, ucard.top + 10.0, cw - 50.0, 22.0),
+                            TextStyle::BodyMedium,
+                            fg,
+                            TextAlign::Left,
+                            true,
+                        );
+                        if !info.notes_preview.is_empty() {
+                            self.renderer.draw_text(
+                                &info.notes_preview,
+                                rect(ucard.left + 16.0, ucard.top + 34.0, cw - 32.0, 22.0),
+                                TextStyle::Caption,
+                                dim,
+                                TextAlign::Left,
+                                true,
+                            );
+                        }
+                        let mut bx = ucard.right - 16.0;
+                        let gh_r = rect(bx - 124.0, ucard.bottom - 40.0, 124.0, 30.0);
+                        self.draw_button(gh_r, i18n.t("upd_open_release"), false, false, &palette);
+                        self.hits.push(HitItem {
+                            rect: gh_r,
+                            action: SettingAction::OpenUpdateRelease(info.html_url.clone()),
+                            in_content: true,
+                        });
+                        bx = gh_r.left - 8.0;
+                        if info.exe_download_url.is_some() {
+                            let dl_r = rect(bx - 154.0, ucard.bottom - 40.0, 154.0, 30.0);
+                            self.draw_button(
+                                dl_r,
+                                i18n.t("upd_download_install"),
+                                true,
+                                false,
+                                &palette,
+                            );
+                            self.hits.push(HitItem {
+                                rect: dl_r,
+                                action: SettingAction::DownloadAndInstallUpdate,
+                                in_content: true,
+                            });
+                        }
+                    }
+                    UpdateState::Downloading {
+                        progress,
+                        downloaded_kb,
+                        total_kb,
+                    } => {
+                        let pct = (progress * 100.0).round() as u32;
+                        let label = if total_kb > 0 {
+                            format!(
+                                "{}… %{} ({:.1} / {:.1} MB)",
+                                i18n.t("upd_downloading"),
+                                pct,
+                                downloaded_kb as f32 / 1024.0,
+                                total_kb as f32 / 1024.0
+                            )
+                        } else {
+                            format!("{}… %{}", i18n.t("upd_downloading"), pct)
+                        };
+                        self.renderer.draw_text(
+                            &label,
+                            rect(ucard.left + 16.0, ucard.top + 14.0, cw - 32.0, 22.0),
+                            TextStyle::BodyMedium,
+                            fg,
+                            TextAlign::Left,
+                            true,
+                        );
+                        let bar_r = rect(ucard.left + 16.0, ucard.bottom - 26.0, cw - 32.0, 6.0);
+                        self.renderer.fill_rounded_rect(bar_r, 3.0, bg);
+                        if progress > 0.01 {
+                            self.renderer.fill_rounded_rect(
+                                rect(bar_r.left, bar_r.top, (cw - 32.0) * progress.clamp(0.0, 1.0), 6.0),
+                                3.0,
+                                accent,
+                            );
+                        }
+                    }
+                    UpdateState::ReadyToRestart { .. } => {
+                        self.renderer.draw_text(
+                            i18n.t("upd_restarting"),
+                            rect(ucard.left + 16.0, ucard.top, cw - 32.0, ucard_h),
+                            TextStyle::BodyMedium,
+                            palette.success,
+                            TextAlign::Left,
+                            true,
+                        );
+                    }
+                    UpdateState::Error(msg) => {
+                        self.renderer.draw_text(
+                            &msg,
+                            rect(ucard.left + 16.0, ucard.top, cw - 170.0, ucard_h),
+                            TextStyle::CaptionWrap,
+                            palette.danger,
+                            TextAlign::Left,
+                            true,
+                        );
+                        let btn = rect(ucard.right - 140.0, ucard.top + 16.0, 124.0, 32.0);
+                        self.draw_button(btn, i18n.t("media_lyrics_retry"), false, false, &palette);
+                        self.hits.push(HitItem {
+                            rect: btn,
+                            action: SettingAction::CheckUpdatesNow,
+                            in_content: true,
+                        });
+                    }
+                }
+                y += ucard_h + 12.0;
             }
         }
 
@@ -1895,7 +2134,20 @@ impl SettingsWindowState {
             true,
         );
 
-        self.renderer.end_draw();
+        if self.renderer.end_draw_immediate() {
+            // Recover cleanly from D2DERR_RECREATE_TARGET / DXGI_ERROR_DEVICE_REMOVED
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(self.hwnd, &mut rc);
+            }
+            let cw = (rc.right - rc.left).max(1) as u32;
+            let ch = (rc.bottom - rc.top).max(1) as u32;
+            if let Ok(new_r) = D2DRenderer::new(self.hwnd, cw, ch, self.dpi_scale) {
+                self.renderer = new_r;
+                self.sv_bmp = None;
+                self.hue_bmp = None;
+            }
+        }
     }
 
     fn draw_section_header(&self, x: f32, y: f32, text: &str, _color: Color) -> f32 {
@@ -1973,7 +2225,7 @@ impl SettingsWindowState {
     }
 
     fn draw_button(&self, r: D2D_RECT_F, label: &str, active: bool, danger: bool, p: &ThemePalette) {
-        let hovered = is_hov(self.hover_pos, r);
+        let hovered = is_hov_in_clip(self.hover_pos, r, self.content_clip);
         let bg = if danger {
             p.danger
         } else if hovered {
@@ -2550,6 +2802,7 @@ impl SettingsWindowState {
         let Some(action) = clicked else {
             self.focus = TextFieldFocus::None;
             self.reset_armed = false;
+            self.city_dropdown_open = false;
             self.render();
             return;
         };
@@ -2573,10 +2826,19 @@ impl SettingsWindowState {
             SettingAction::FocusField(f) => {
                 self.focus = f;
             }
-            SettingAction::SetGreetingMode(m) => self.cfg.greeting_mode = m,
+            SettingAction::SetGreetingMode(m) => {
+                self.cfg.greeting_mode = m;
+                if m != GreetingMode::CustomOnly && self.focus == TextFieldFocus::CustomGreeting {
+                    self.focus = TextFieldFocus::None;
+                }
+            }
             SettingAction::SetLanguage(lang) => {
                 self.cfg.language = lang;
                 self.i18n = I18n::load(&self.cfg.language);
+                let title = HSTRING::from(self.i18n.t("settings_title"));
+                unsafe {
+                    let _ = SetWindowTextW(self.hwnd, &title);
+                }
             }
             SettingAction::ToggleAutostart => {
                 self.cfg.autostart = !self.cfg.autostart;
@@ -2596,16 +2858,30 @@ impl SettingsWindowState {
                 }
                 self.reset_armed = false;
                 self.cfg = AppConfig::default();
+                self.cfg.apply_autostart();
                 self.i18n = I18n::load(&self.cfg.language);
+                let title = HSTRING::from(self.i18n.t("settings_title"));
+                unsafe {
+                    let _ = SetWindowTextW(self.hwnd, &title);
+                }
                 self.accent_hex_buf.clear();
-                sync_titlebar_theme(self.hwnd, self.cfg.color_mode);
+                self.color_picker_open = false;
+                self.city_dropdown_open = false;
+                let (h, s, v) = rgb_to_hsv(self.cfg.palette().accent);
+                self.picker_h = h;
+                self.picker_s = s;
+                self.picker_v = v;
+                for p in &mut self.plugins {
+                    p.enabled = true;
+                }
+                self.mica_active = sync_titlebar_theme(self.hwnd, self.cfg.color_mode);
                 reload_plugins = true;
                 weather_changed = true;
             }
             SettingAction::SetTheme(t) => self.cfg.theme_preset = t,
             SettingAction::SetColorMode(m) => {
                 self.cfg.color_mode = m;
-                sync_titlebar_theme(self.hwnd, m);
+                self.mica_active = sync_titlebar_theme(self.hwnd, m);
             }
             SettingAction::SetAccent(hex) => {
                 self.accent_hex_buf = hex.clone().unwrap_or_default();
@@ -2707,10 +2983,12 @@ impl SettingsWindowState {
                         .iter()
                         .position(|c| c.eq_ignore_ascii_case(&self.cfg.weather_city))
                     {
-                        self.city_dropdown_scroll = pos.saturating_sub(2);
+                        let max_off = CITY_PRESETS.len().saturating_sub(7);
+                        self.city_dropdown_scroll = pos.saturating_sub(2).min(max_off);
                     }
                 }
                 self.render();
+                self.clamp_scroll();
                 return;
             }
             SettingAction::SelectWeatherCity(city) => {
@@ -2784,7 +3062,24 @@ impl SettingsWindowState {
                 return;
             }
             SettingAction::OpenGithub => {
-                shell_open("https://github.com/efetemel");
+                shell_open("https://github.com/efetemel/dynamicisland");
+                return;
+            }
+            SettingAction::ToggleAutoCheckUpdates => {
+                self.cfg.auto_check_updates = !self.cfg.auto_check_updates;
+            }
+            SettingAction::CheckUpdatesNow => {
+                self.updater.check_now(false);
+                self.render();
+                return;
+            }
+            SettingAction::DownloadAndInstallUpdate => {
+                self.updater.download_and_install();
+                self.render();
+                return;
+            }
+            SettingAction::OpenUpdateRelease(url) => {
+                shell_open(&url);
                 return;
             }
         }
@@ -2814,6 +3109,18 @@ impl SettingsWindowState {
 
     fn handle_mouse_move(&mut self, x: f32, y: f32) {
         self.hover_pos = Some((x, y));
+        if !self.mouse_tracked {
+            self.mouse_tracked = true;
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+        }
         match self.active_drag {
             Some(ActiveDrag::Slider {
                 kind,
@@ -2822,18 +3129,34 @@ impl SettingsWindowState {
             }) => {
                 self.apply_slider(kind, track_left, track_w, x);
                 self.emit(false, false, false);
+                self.render();
             }
             Some(ActiveDrag::ColorSv(r)) => {
                 self.apply_color_sv(r, x, y);
                 self.emit(false, false, false);
+                self.render();
             }
             Some(ActiveDrag::ColorHue(r)) => {
                 self.apply_color_hue(r, x);
                 self.emit(false, false, false);
+                self.render();
             }
-            None => {}
+            None => {
+                // Only repaint when the hovered control actually changes (eliminates 1000Hz mouse GPU spikes)
+                let cur_hit = self.hits.iter().rposition(|h| {
+                    if h.in_content
+                        && (y < self.content_clip.top || y > self.content_clip.bottom)
+                    {
+                        return false;
+                    }
+                    x >= h.rect.left && x <= h.rect.right && y >= h.rect.top && y <= h.rect.bottom
+                });
+                if cur_hit != self.last_hovered_hit {
+                    self.last_hovered_hit = cur_hit;
+                    self.render();
+                }
+            }
         }
-        self.render();
     }
 
     fn handle_mouse_up(&mut self) {
@@ -2981,6 +3304,10 @@ unsafe extern "system" fn settings_wnd_proc(
             state.render();
             LRESULT(0)
         }
+        WM_APP_UPDATER_REDRAW => {
+            state.render();
+            LRESULT(0)
+        }
         WM_SIZE => {
             let w = (lparam.0 & 0xFFFF) as u32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
@@ -3033,14 +3360,42 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF).max(96) as f32 / 96.0;
+            state.dpi_scale = new_dpi;
+            let suggested = *(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            state.mouse_tracked = false;
+            state.hover_pos = None;
+            state.last_hovered_hit = None;
+            state.render();
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            state.active_drag = None;
+            LRESULT(0)
+        }
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
-            state.emit(false, false, true);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(ptr));
+            let owned = Box::from_raw(ptr);
+            owned.updater.set_settings_notify(None);
+            owned.emit(false, false, true);
+            drop(owned);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

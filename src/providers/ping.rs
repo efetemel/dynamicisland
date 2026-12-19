@@ -266,7 +266,7 @@ fn icmp_ping_once(ip_str: &str, timeout_ms: u32) -> Option<u32> {
         );
         IcmpCloseHandle(handle);
         if count > 0 {
-            let reply = &*(reply_buf.as_ptr() as *const IcmpEchoReply);
+            let reply = std::ptr::read_unaligned(reply_buf.as_ptr() as *const IcmpEchoReply);
             if reply.status == 0 {
                 return Some(reply.round_trip_time);
             }

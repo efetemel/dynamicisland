@@ -430,7 +430,7 @@ fn run_radio_worker(
     state: Arc<Mutex<QuickControlsSnapshot>>,
     notify: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
-    let mut last_poll = Instant::now() - Duration::from_secs(60);
+    let mut last_poll = Instant::now();
 
     let refresh_radios = |state: &Arc<Mutex<QuickControlsSnapshot>>| -> bool {
         let (wifi_avail, wifi_on, bt_avail, bt_on) = query_radios();
@@ -466,7 +466,9 @@ fn run_radio_worker(
     }
 
     loop {
-        match rx.recv_timeout(Duration::from_millis(250)) {
+        let poll_interval = Duration::from_secs(5);
+        let wait = poll_interval.saturating_sub(last_poll.elapsed());
+        match rx.recv_timeout(wait) {
             Ok(cmd) => match cmd {
                 QuickControlCommand::SetBrightness(_) => {}
                 QuickControlCommand::ToggleWifi => {

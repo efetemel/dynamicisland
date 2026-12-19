@@ -33,7 +33,7 @@ pub struct MediaSnapshot {
     pub position_secs: f64,
     pub position_updated_at: Option<Instant>,
     pub duration_secs: f64,
-    pub thumbnail_bytes: Option<Vec<u8>>,
+    pub thumbnail_bytes: Option<Arc<Vec<u8>>>,
     pub thumbnail_version: u64,
 }
 
@@ -155,18 +155,18 @@ fn run_media_loop(
     let mut tracker = ThumbTracker::new();
 
     loop {
-        let cur_filter = *filter.lock().unwrap();
+        let cur_filter = *filter.lock().unwrap_or_else(|e| e.into_inner());
 
         // Process all pending user media commands on the active filtered session
         while let Ok(cmd) = rx.try_recv() {
-            if let Some(session) = pick_best_session(&manager, cur_filter) {
+            if let Some((session, ..)) = pick_best_session(&manager, cur_filter) {
                 handle_command(&session, cmd);
             }
         }
 
         let new_snap = read_best_session(&manager, cur_filter, &mut tracker, &state);
         let changed = {
-            let mut guard = state.lock().unwrap();
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             let diff = guard.has_session != new_snap.has_session
                 || guard.is_playing != new_snap.is_playing
                 || guard.title != new_snap.title
@@ -184,8 +184,8 @@ fn run_media_loop(
 
         // Wait up to 400ms or wake immediately on a command
         if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(400)) {
-            let cur_filter = *filter.lock().unwrap();
-            if let Some(session) = pick_best_session(&manager, cur_filter) {
+            let cur_filter = *filter.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((session, ..)) = pick_best_session(&manager, cur_filter) {
                 handle_command(&session, cmd);
             }
         }
@@ -298,9 +298,24 @@ fn collect_sessions(
 fn pick_best_session(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
     filter: MediaFilterConfig,
-) -> Option<GlobalSystemMediaTransportControlsSession> {
+) -> Option<(
+    GlobalSystemMediaTransportControlsSession,
+    windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+    bool,
+    String,
+    String,
+    String,
+)> {
     let sessions = collect_sessions(manager);
-    let mut best: Option<(i32, GlobalSystemMediaTransportControlsSession)> = None;
+    let mut best: Option<(
+        i32,
+        GlobalSystemMediaTransportControlsSession,
+        windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+        bool,
+        String,
+        String,
+        String,
+    )> = None;
 
     for session in sessions {
         let status = session
@@ -353,12 +368,12 @@ fn pick_best_session(
             (false, true) => 2,
             (false, false) => 1,
         };
-        if best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
-            best = Some((score, session));
+        if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+            best = Some((score, session, props, is_playing, title, artist, source_app));
         }
     }
 
-    best.map(|(_, s)| s)
+    best.map(|(_, s, p, playing, title, artist, app)| (s, p, playing, title, artist, app))
 }
 
 fn handle_command(session: &GlobalSystemMediaTransportControlsSession, cmd: MediaCommand) {
@@ -387,9 +402,15 @@ fn handle_command(session: &GlobalSystemMediaTransportControlsSession, cmd: Medi
         MediaCommand::SeekRelative(delta_secs) => {
             if let Ok(tl) = session.GetTimelineProperties() {
                 if let (Ok(pos), Ok(end)) = (tl.Position(), tl.EndTime()) {
-                    let cur = pos.Duration as f64 / 10_000_000.0;
-                    let max_s = (end.Duration as f64 / 10_000_000.0).max(0.0);
-                    let target = (cur + delta_secs).clamp(0.0, max_s);
+                    let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0);
+                    let cur = (pos.Duration as f64 / 10_000_000.0).max(0.0);
+                    let min_s = (start as f64 / 10_000_000.0).max(0.0);
+                    let max_s = (end.Duration as f64 / 10_000_000.0).max(min_s);
+                    let target = if max_s > min_s {
+                        (cur + delta_secs).clamp(min_s, max_s)
+                    } else {
+                        (cur + delta_secs).max(0.0)
+                    };
                     let ticks = (target * 10_000_000.0) as i64;
                     if let Ok(op) = session.TryChangePlaybackPositionAsync(ticks) {
                         let _ = op.get();
@@ -406,37 +427,13 @@ fn read_best_session(
     tracker: &mut ThumbTracker,
     prev_state: &Arc<Mutex<MediaSnapshot>>,
 ) -> MediaSnapshot {
-    let Some(session) = pick_best_session(manager, filter) else {
+    let Some((session, props, is_playing, title, artist, source_app)) =
+        pick_best_session(manager, filter)
+    else {
         tracker.last_track_key.clear();
         tracker.retry_left = 0;
         return MediaSnapshot::default();
     };
-
-    let playback_status = session
-        .GetPlaybackInfo()
-        .and_then(|info| info.PlaybackStatus())
-        .unwrap_or(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed);
-
-    let is_playing =
-        playback_status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-
-    let props = match session
-        .TryGetMediaPropertiesAsync()
-        .and_then(|op| op.get())
-    {
-        Ok(p) => p,
-        Err(_) => return MediaSnapshot::default(),
-    };
-
-    let title = props.Title().map(|s| s.to_string_lossy()).unwrap_or_default();
-    let artist = props
-        .Artist()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_default();
-    let source_app = session
-        .SourceAppUserModelId()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_default();
 
     let (position_secs, duration_secs) = session
         .GetTimelineProperties()
@@ -446,14 +443,15 @@ fn read_best_session(
             let pos = tl.Position().map(|t| t.Duration).unwrap_or(0);
             let dur = ((end - start).max(0)) as f64 / 10_000_000.0;
             let cur = ((pos - start).max(0)) as f64 / 10_000_000.0;
-            (cur.min(dur.max(cur)), dur)
+            let clamped = if dur > 0.1 { cur.min(dur) } else { cur };
+            (clamped, dur)
         })
         .unwrap_or((0.0, 0.0));
 
     let track_key = format!("{title}|{artist}|{source_app}");
     let browser = is_browser_app(&source_app);
 
-    let thumbnail_bytes = if track_key != tracker.last_track_key {
+    let thumbnail_bytes: Option<Arc<Vec<u8>>> = if track_key != tracker.last_track_key {
         tracker.prev_track_thumb_hash = tracker.last_thumb_hash;
         tracker.last_track_key = track_key;
         tracker.thumb_version = tracker.thumb_version.wrapping_add(1);
@@ -470,7 +468,7 @@ fn read_best_session(
         } else {
             tracker.last_thumb_hash = new_hash;
             tracker.retry_left = if browser { 2 } else { 0 };
-            raw
+            raw.map(Arc::new)
         }
     } else if tracker.retry_left > 0 {
         tracker.retry_left -= 1;
@@ -483,16 +481,24 @@ fn read_best_session(
             tracker.last_thumb_hash = new_hash;
             tracker.thumb_version = tracker.thumb_version.wrapping_add(1);
             tracker.retry_left = 0;
-            raw
+            raw.map(Arc::new)
         } else {
-            prev_state.lock().unwrap().thumbnail_bytes.clone()
+            prev_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .thumbnail_bytes
+                .clone()
         }
     } else {
-        prev_state.lock().unwrap().thumbnail_bytes.clone()
+        prev_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .thumbnail_bytes
+            .clone()
     };
 
     let prev_pos = {
-        let g = prev_state.lock().unwrap();
+        let g = prev_state.lock().unwrap_or_else(|e| e.into_inner());
         (g.position_secs, g.position_updated_at, g.is_playing)
     };
     let position_updated_at = if (prev_pos.0 - position_secs).abs() >= 0.05
@@ -523,10 +529,11 @@ fn read_thumbnail(
 ) -> Option<Vec<u8>> {
     let thumb_ref = props.Thumbnail().ok()?;
     let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
-    let size = stream.Size().ok()? as u32;
-    if size == 0 || size > 4 * 1024 * 1024 {
+    let size_u64 = stream.Size().ok()?;
+    if size_u64 == 0 || size_u64 > 4 * 1024 * 1024 {
         return None;
     }
+    let size = size_u64 as u32;
     let reader = DataReader::CreateDataReader(&stream).ok()?;
     let loaded = reader.LoadAsync(size).ok()?.get().ok()?;
     let mut buf = vec![0u8; loaded as usize];
